@@ -1,0 +1,1985 @@
+# Spectra — iOS Mobile Agent
+
+## Product Requirements Document & System Architecture
+
+**Author:** Krish Maheshwari
+**Version:** 1.0
+**Team:** 4 engineers
+**Format:** 36-hour hackathon + 8 hours pre-work
+**Stack:** Python 3.11+, facebook-wda, Gemini API, iOS Simulator
+
+---
+
+## 1. Executive Summary
+
+### 1.1 What Is Spectra?
+
+Spectra is an AI agent that controls iOS apps by reading the accessibility tree — the same structured data screen readers use — instead of taking screenshots. You tell it what to do in plain English (or by voice), and it navigates apps on your iPhone autonomously.
+
+Every iOS app exposes a structured, semantic map of its UI through the accessibility tree. Buttons have names, text fields have labels, switches have states. This is the data VoiceOver uses to help blind users. Today's AI agents (Anthropic Computer Use, OpenAI CUA) ignore this data and instead screenshot the screen, send the image to a vision model at roughly 3,000–5,000 tokens per frame, and guess where to click by pixel coordinates. That approach is slow, expensive, and breaks when a button moves 20 pixels.
+
+Spectra reads the accessibility tree instead. It gets a structured list of every interactive element — name, type, position, state — in roughly 200–500 tokens. It sends this to Gemini, which decides what to tap, type, or scroll, and executes the action. Same result, 10x cheaper, 5x faster, and it does not break on UI changes because it targets elements by name, not coordinates. When the tree is unavailable or too sparse (fewer than 3 interactive elements), Spectra automatically falls back to screenshot-based perception using Gemini's vision capabilities, so it can still operate on canvas views, games, or apps with poor accessibility support.
+
+### 1.2 Three Demo Modes
+
+- **Text command:** User types "turn on Dark Mode" and watches the agent navigate Settings autonomously.
+- **Voice command:** Same loop but triggered by speaking a natural language instruction.
+- **Record and replay:** The agent records what it did as a script file, then replays it deterministically without any LLM calls.
+
+### 1.3 Why This Matters
+
+| Metric | Screenshot Agents | Spectra |
+|--------|-------------------|---------|
+| Tokens per step | 3,000–5,000 | 200–500 |
+| Speed per action | 2–5 seconds | 0.3–0.8 seconds |
+| Resilience to UI changes | Breaks on pixel shifts | Targets elements by name |
+| Cost per 100-action session | $5–10 | $1–2 |
+
+---
+
+## 2. Problem Statement
+
+### 2.1 The User Problem
+
+People spend 4+ hours daily on their phones doing repetitive tasks: ordering food, scheduling appointments, filling forms, managing messages, organizing photos. Every one of these tasks involves the same pattern: open an app, navigate to the right screen, tap the right elements, type the right text, confirm. It is tedious, predictable, and automatable.
+
+### 2.2 Why Current Solutions Fail
+
+**Screenshot-based agents (Anthropic Computer Use, OpenAI CUA)** are slow, expensive at 3,000+ tokens per screenshot, and brittle to UI changes. They send full screenshots to vision models and guess coordinates — if a button moves 20 pixels, the agent breaks.
+
+**Developer testing tools (Appium, XCUITest)** require a Mac, Xcode, provisioning profiles, and are designed for QA engineers, not end users. The setup friction alone eliminates consumer use cases.
+
+**Platform-native automation** is limited. Google is building Gemini-powered UI automation into Android 17, but nothing equivalent exists for iOS. Apple Intelligence and App Intents only work within Apple's own narrow scope — you cannot automate third-party app flows.
+
+### 2.3 The Core Insight
+
+Every iOS app already exposes a structured, semantic representation of its UI through the accessibility tree. This is the same data VoiceOver uses to help blind users navigate apps. An agent that reads accessibility trees instead of screenshots can: identify elements by role and name rather than pixel coordinates; interact deterministically using stable references; consume 10–50x fewer tokens than vision-based approaches; and operate faster and more reliably. No one has built a consumer-facing iOS agent around this.
+
+---
+
+## 3. Solution Overview
+
+### 3.1 How Spectra Works
+
+Spectra operates in a continuous observe-think-act loop:
+
+- **Observe:** The Tree Reader pulls the accessibility tree XML from WebDriverAgent, filters roughly 2,000 raw elements down to roughly 30 interactive ones, and assigns stable reference numbers: [1], [2], [3]. Output is roughly 200–500 tokens of compact text. If the tree extraction fails or returns fewer than 3 interactive elements, the reader automatically captures a screenshot as fallback.
+- **Think:** The LLM Planner sends the compact tree, the user's task, and recent action history to Gemini via tool_use. Gemini returns a structured action like {tool: "tap", ref: 4}. In screenshot fallback mode, Gemini uses vision to return coordinate-based actions instead.
+- **Act:** The Action Executor translates the tool call into a WDA REST command — tap by coordinates from the ref_map, type text, scroll, or handle alerts. It then waits 800ms for the UI to settle.
+- **Loop:** Re-snap the tree and repeat until the task is complete or the agent gets stuck. Maximum 15 steps per task.
+
+### 3.2 Key Technical Decisions
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| iOS automation layer | WDA + facebook-wda (no Appium) | Direct HTTP to WDA, no middleware overhead, Python-native |
+| LLM | Gemini Flash via tool_use | Structured JSON output with zero parse errors, fast enough for real-time |
+| Perception | Accessibility tree (primary), screenshot fallback | 10x fewer tokens via tree; screenshot fallback when tree extraction fails or returns < 3 interactive elements |
+| Simulator vs. device | Simulator only | No code signing, no provisioning profiles, zero setup friction |
+| Language | Python 3.11+ | facebook-wda is Python-only, fastest prototyping speed |
+
+### 3.3 Competitive Landscape
+
+| Company | Approach | iOS Support | Differentiation from Spectra |
+|---------|----------|-------------|------------------------------|
+| Anthropic Computer Use | Screenshots + vision | Desktop only | Spectra uses accessibility tree, 10x cheaper |
+| OpenAI CUA | Screenshots + vision | Desktop only | Same fundamental limitation as Anthropic |
+| Droidrun | Accessibility tree, structured text | Bolt-on (ios-portal) | Android-first; Spectra is iOS-native |
+| Minitap/mobile-use | Multi-agent decomposition | Via platform adapter | Spectra is simpler, single-agent loop |
+| Callstack agent-device | Snapshot + refs CLI | Experimental | Spectra adds voice, recording, replay |
+| Google (Android 17) | Gemini UI automation | None | Platform-locked to Android |
+
+---
+
+## 4. System Architecture
+
+### 4.1 Architecture Diagram
+
+The system follows a layered pipeline architecture with four primary modules and three auxiliary modules:
+
+```
+User command (text or voice)
+        │
+        v
+┌──────────────────┐
+│   Task Router     │  Classifies intent → picks target app(s)
+│                   │  Detects multi-app / comparison tasks
+└────────┬─────────┘
+         │
+         v
+┌──────────────────┐
+│   Plan Preview    │  For complex tasks: generates step plan
+│                   │  User approves / edits before execution
+└────────┬─────────┘
+         │
+         v
+┌──────────────────┐
+│   Tree Reader     │  Pulls accessibility tree XML from WDA
+│                   │  Filters ~2,000 elements → ~30 interactive
+│                   │  Assigns stable refs: [1], [2], [3]...
+│                   │  Output: ~200-500 tokens of compact text
+│                   │
+│   FALLBACK:       │  If WDA fails or tree has < 3 elements:
+│   Screenshot      │  Takes screenshot via WDA, sends to Gemini
+│                   │  Vision model identifies elements + coords
+└────────┬─────────┘
+         │
+         v
+┌──────────────────┐
+│   LLM Planner    │  Gemini API with tool_use (12 tools)
+│                   │  Receives: tree + task + history + memory
+│                   │  Returns: structured action
+└────────┬─────────┘
+         │
+         v
+┌──────────────────┐
+│  Safety Layer     │  Confirmation gates (send/buy/delete)
+│                   │  User takeover for passwords/payment
+└────────┬─────────┘
+         │
+         v
+┌──────────────────┐
+│  Action Executor  │  Translates tool call → WDA REST command
+│                   │  Tap, type, scroll, handle alerts
+│                   │  Updates cross-app memory
+│                   │  Waits for UI to settle
+└────────┬─────────┘
+         │
+         v
+    Re-snap tree → loop until task complete or stuck
+    (runs in background thread with live progress feed)
+```
+
+### 4.2 Module Dependency Graph
+
+```
+WDA on Simulator ──→ Tree Reader ──→ Agent Loop (orchestrator)
+                          │                    │
+                          v                    v
+                    Tree Parser          Action Executor
+                          │                    │
+                          v                    v
+                    LLM Planner ──→ End-to-end demo
+                          │                │
+                     ┌────┼────┐           v
+                     v    v    v    Recording / Replay
+                  Memory Gates Takeover
+                          │
+                          v
+                    Task Router ──→ Plan Preview
+```
+
+Sprints 1–5 are sequential (each depends on the previous). Sprints 6–8 are parallel and can be worked on simultaneously once Sprint 5 is complete.
+
+---
+
+## 5. Module Specifications
+
+This section defines each module's purpose, public API, data contracts, and integration points. Use this as the authoritative reference when implementing or when feeding context to an AI coding agent.
+
+### Quick Reference: Module Map
+
+| Module | File | Depends On | Called By |
+|--------|------|-----------|-----------|
+| Tree Parser | core/tree_parser.py | (none — pure function) | Tree Reader |
+| Tree Reader | core/tree_reader.py | Tree Parser, facebook-wda | Agent Loop |
+| LLM Planner | core/planner.py | google-genai SDK | Agent Loop |
+| Action Executor | core/executor.py | facebook-wda | Agent Loop |
+| Stuck Detector | core/stuck_detector.py | (none — pure logic) | Agent Loop |
+| Cross-App Memory | core/memory.py | (none — dict wrapper) | Agent Loop, LLM Planner (via prompt) |
+| Plan Preview | core/plan_preview.py | LLM Planner | Agent Loop (before main loop) |
+| Confirmation Gates | core/gates.py | (none — pattern matcher) | Agent Loop (between plan and execute) |
+| User Takeover | core/takeover.py | (none — input/output) | Agent Loop (on handoff action) |
+| Background Runner | core/background.py | Agent Loop, threading | UI / main entry point |
+| Task Router | core/router.py | LLM Planner or keyword matching | Agent Loop (before main loop) |
+| Voice Input | voice/listener.py | speech_recognition, pyaudio | Main entry point |
+| Recorder | recorder/recorder.py | (none — file I/O) | Agent Loop |
+| Replayer | recorder/replayer.py | Matcher, Executor | Main entry point |
+| Matcher | recorder/matcher.py | (none — pure logic) | Replayer |
+| Terminal UI | ui/terminal.py | rich | Agent Loop (via callback) |
+
+### Data Flow: Single-App Task
+
+```
+User: "Turn on Dark Mode"
+  → TaskRouter.route() → {category: 'settings', apps: [{name: 'Settings'}], multi_app: false}
+  → (skip plan preview — simple task)
+  → Agent Loop:
+      → TreeReader.snapshot() → (compact_tree, ref_map, metadata)
+      → Planner.next_action(tree, task, history, metadata, memory) → {name: 'tap', input: {ref: 4}}
+      → ConfirmationGate.check(action, ref_map) → false (not sensitive)
+      → Executor.run('tap', {ref: 4}, ref_map) → "Tapped [4] 'Display & Brightness'"
+      → StuckDetector.record(tree, 'tap', 4)
+      → (repeat until done)
+```
+
+### Data Flow: Cross-App Comparison Task
+
+```
+User: "Compare Uber and Lyft prices to the airport, book the cheapest"
+  → TaskRouter.route() → {category: 'rideshare', apps: [Uber, Lyft], multi_app: true, comparison: true}
+  → PlanPreview.generate_plan() → ["Open Uber", "Search airport", "Store price", "Open Lyft", "Search airport", "Compare", "Book cheaper"]
+  → PlanPreview.present_and_confirm(plan) → (user approves)
+  → Executor.open_app('com.ubercab.UberClient')
+  → Agent Loop (Uber):
+      → ... navigate to price ...
+      → Planner returns {name: 'remember', input: {key: 'uber_price', value: '$18.50'}}
+      → AgentMemory.store('uber_price', '$18.50')
+      → Planner returns {name: 'go_home'}
+  → Executor.open_app('com.zimride.instant')
+  → Agent Loop (Lyft):
+      → ... navigate to price ...
+      → Planner sees MEMORY: uber_price=$18.50, compares with Lyft price
+      → Planner returns {name: 'tap', input: {ref: 7}} (book button)
+      → ConfirmationGate.check() → true! Label matches "Book ride"
+      → ConfirmationGate.request_confirmation() → user approves
+      → Executor.run('tap', {ref: 7}, ref_map) → "Tapped [7] 'Book ride'"
+      → Planner returns {name: 'done', input: {summary: 'Booked Lyft for $15.00 (cheaper than Uber $18.50)'}}
+```
+
+### 5.1 Tree Parser (core/tree_parser.py)
+
+#### Purpose
+
+Convert raw WDA accessibility tree XML (roughly 38,000 characters, roughly 2,000 elements) into a compact, ref-tagged format (roughly 300 tokens, roughly 30 elements) that an LLM can consume efficiently.
+
+#### Public API
+
+```python
+def parse_tree(xml_string: str) -> tuple[str, dict]:
+    """
+    Args:
+        xml_string: Raw XML from WDA c.source()
+    Returns:
+        compact_text: Human-readable ref-tagged text
+        ref_map: dict mapping ref_number -> {
+            type: str,      # e.g. 'XCUIElementTypeButton'
+            label: str,     # Element label/name
+            value: str,     # Element value (if any)
+            x: int,         # Position x
+            y: int,         # Position y
+            width: int,     # Element width
+            height: int     # Element height
+        }
+    """
+```
+
+#### Output Format
+
+```
+[1] NavBar "Settings"
+[2] Cell "Wi-Fi" → "Connected"
+[3] Cell "Bluetooth" → "On"
+[4] Cell "General"
+[5] Switch "Airplane Mode" → "0" [disabled]
+```
+
+#### Filtering Rules
+
+The filter must walk the XML tree recursively and apply these rules:
+
+- **Skip entirely:** StatusBar, ScrollBar, Key, Keyboard, PageIndicator
+- **Skip invisible:** Any element where `visible="false"`
+- **Skip zero-size:** Any element where `width="0"` or `height="0"` — these are non-visual logical containers that cannot be tapped
+- **Skip unlabeled containers:** Type=Other or Group with no label or name attribute — but still recurse into their children
+- **Keep interactive:** Button, TextField, SecureTextField, SearchField, TextArea, Switch, Slider, Link, Cell, Tab, SegmentedControl
+- **Keep structural (for context):** NavigationBar, TabBar, Alert, Sheet
+- **Assign refs:** Sequential [1], [2], [3] numbers to every kept element
+- **Short-name types:** XCUIElementTypeButton → Button, XCUIElementTypeCell → Cell, etc.
+- **Include state:** Selected, disabled flags and value (if different from label)
+- **Indent children:** Show minimal hierarchy for elements inside nav bars, tab bars, alerts
+
+#### Type Short Names
+
+```python
+{
+    'XCUIElementTypeButton': 'Button',
+    'XCUIElementTypeStaticText': 'Text',
+    'XCUIElementTypeTextField': 'TextField',
+    'XCUIElementTypeSecureTextField': 'SecureField',
+    'XCUIElementTypeTable': 'Table',
+    'XCUIElementTypeCell': 'Cell',
+    'XCUIElementTypeNavigationBar': 'NavBar',
+    'XCUIElementTypeTabBar': 'TabBar',
+    'XCUIElementTypeSwitch': 'Switch',
+    'XCUIElementTypeSlider': 'Slider',
+    'XCUIElementTypeAlert': 'Alert',
+    'XCUIElementTypeSheet': 'Sheet',
+    'XCUIElementTypeSearchField': 'SearchField',
+    'XCUIElementTypeImage': 'Image',
+    'XCUIElementTypeLink': 'Link',
+    'XCUIElementTypeScrollView': 'ScrollView',
+}
+```
+
+#### Acceptance Criteria
+
+- `parse_tree(xml_string)` returns `(compact_text, ref_map)`
+- `compact_text` contains only interactive/meaningful elements with [ref] numbers
+- `ref_map` is a dict mapping ref → {type, label, value, x, y, width, height}
+- Settings top-level screen produces fewer than 500 tokens
+- Tested on at least 3 different app screens (Settings, Messages, Calendar)
+
+---
+
+### 5.2 Tree Reader (core/tree_reader.py)
+
+#### Purpose
+
+Wraps WDA connection, tree extraction, alert detection, keyboard state detection, and screenshot fallback into a single call. This is the interface the agent loop uses to observe the screen. When the accessibility tree is unavailable or too sparse, it automatically falls back to a screenshot-based perception mode.
+
+#### Public API
+
+```python
+class TreeReader:
+    def __init__(self, wda_url: str = 'http://localhost:8100'):
+        """Initialize with WDA server URL."""
+
+    def snapshot(self) -> tuple[str, dict, dict]:
+        """
+        Returns:
+            compact_tree: str   # From parse_tree(), OR screenshot description
+            ref_map: dict       # From parse_tree(), OR empty dict in fallback mode
+            metadata: {
+                'app_name': str,             # Current app name
+                'keyboard_visible': bool,     # Keyboard on screen
+                'alert_present': bool,        # Alert/sheet visible
+                'perception_mode': str,       # 'tree' or 'screenshot'
+                'screenshot_b64': str | None, # Base64 PNG if fallback triggered
+            }
+        """
+```
+
+#### Screenshot Fallback Logic
+
+The fallback triggers in two cases:
+
+- **WDA failure:** If `c.source()` throws a connection error or timeout, the reader catches the exception and falls back to `c.screenshot()` instead. The screenshot is captured as a base64-encoded PNG.
+- **Sparse tree:** If `parse_tree()` returns a `ref_map` with fewer than 3 interactive elements, the tree is considered too sparse to be useful (likely a canvas view, game, or broken accessibility). The reader captures a screenshot alongside the sparse tree.
+
+When fallback is triggered, the metadata includes `perception_mode: "screenshot"` and `screenshot_b64` with the base64 PNG data. The Planner module uses this to switch from ref-based actions to coordinate-based actions via Gemini's vision capabilities.
+
+#### Fallback Pseudocode
+
+```python
+def snapshot(self):
+    try:
+        raw = self.client.source()
+        compact, ref_map = parse_tree(raw)
+        
+        if len(ref_map) < 3:  # Sparse tree fallback
+            screenshot_b64 = self._take_screenshot()
+            metadata = {
+                'perception_mode': 'screenshot',
+                'screenshot_b64': screenshot_b64,
+                'sparse_tree': compact,  # Include what we got
+                ...  # other metadata
+            }
+            return compact, ref_map, metadata
+        
+        metadata = {'perception_mode': 'tree', ...}
+        return compact, ref_map, metadata
+    
+    except Exception:  # WDA failure fallback
+        screenshot_b64 = self._take_screenshot()
+        metadata = {
+            'perception_mode': 'screenshot',
+            'screenshot_b64': screenshot_b64,
+            ...  # other metadata
+        }
+        return '[screenshot mode - tree unavailable]', {}, metadata
+
+def _take_screenshot(self) -> str:
+    import base64
+    png_data = self.client.screenshot()
+    return base64.b64encode(png_data).decode('utf-8')
+```
+
+#### Behavior
+
+- Calls WDA `c.source()` to get raw XML
+- Passes raw XML to `parse_tree()` from tree_parser.py
+- Checks ref_map size: if fewer than 3 elements, triggers screenshot fallback
+- Detects keyboard by checking for `XCUIElementTypeKeyboard` in raw XML
+- Detects alerts by checking for `XCUIElementTypeAlert` in raw XML
+- Extracts app name from the root `XCUIElementTypeApplication` element
+- Handles WDA connection errors gracefully by falling back to screenshot mode
+- Sets `perception_mode` in metadata so downstream modules know which mode is active
+
+---
+
+### 5.3 LLM Planner (core/planner.py)
+
+#### Purpose
+
+Send the compact tree, user goal, and action history to Gemini and get back a structured action via native tool_use. No text parsing is needed — Gemini returns schema-validated JSON.
+
+#### Public API
+
+```python
+class Planner:
+    def __init__(self, model: str = 'gemini-3-flash-preview'):
+        """Initialize Gemini client with prompt caching."""
+
+    def next_action(
+        self,
+        tree: str,
+        task: str,
+        history: list[str],
+        metadata: dict,
+        warning: str | None = None
+    ) -> dict:
+        """
+        Tree mode (primary). Returns: {
+            'name': str,     # Tool name (tap, type_text, etc.)
+            'input': dict,   # Tool parameters
+        }
+        """
+
+    def next_action_vision(
+        self,
+        screenshot_b64: str,
+        tree: str,
+        task: str,
+        history: list[str],
+        metadata: dict,
+        warning: str | None = None
+    ) -> dict:
+        """
+        Screenshot fallback mode. Same return format.
+        Sends screenshot as image to Gemini vision.
+        Uses tap_xy tool instead of ref-based tap.
+        """
+```
+
+#### Tool Definitions
+
+The planner exposes twelve tools to Gemini. Each call must use `tool_choice={"type": "any"}` to force action selection and prevent chatty non-action responses.
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| tap | ref: int, reasoning: str | Tap a UI element by its [ref] number |
+| tap_xy | x: int, y: int, reasoning: str | Tap screen coordinates (screenshot fallback mode only) |
+| type_text | ref: int, text: str, reasoning: str | Type text into a focused text field |
+| scroll | direction: up\|down, reasoning: str | Scroll the screen to reveal content |
+| go_back | reasoning: str | Navigate back (back button or left-edge swipe) |
+| go_home | reasoning: str | Press home button |
+| wait | seconds: 1–5, reasoning: str | Wait for content to load |
+| remember | key: str, value: str, reasoning: str | Store a value in memory for later use across app switches |
+| handoff | reason: str, resume_hint: str | Pause and hand control to user for sensitive input |
+| plan | steps: list[str], reasoning: str | Generate a step-by-step plan for complex tasks |
+| done | summary: str | Task is complete |
+| stuck | reason: str | Cannot make progress |
+
+#### Complete Tool JSON Schemas
+
+For AI coding agents implementing `core/planner.py` — use these exact schemas:
+
+```python
+TOOLS = [
+    {
+        "name": "tap",
+        "description": "Tap a UI element by its ref number from the accessibility tree",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "ref": {"type": "integer", "description": "Element [ref] number"},
+                "reasoning": {"type": "string", "description": "Why this action"}
+            },
+            "required": ["ref", "reasoning"]
+        }
+    },
+    {
+        "name": "tap_xy",
+        "description": "Tap screen coordinates directly. Only use in screenshot fallback mode when no ref_map is available.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "X coordinate"},
+                "y": {"type": "integer", "description": "Y coordinate"},
+                "reasoning": {"type": "string"}
+            },
+            "required": ["x", "y", "reasoning"]
+        }
+    },
+    {
+        "name": "type_text",
+        "description": "Type text into a text field. The field will be tapped first to focus it.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "ref": {"type": "integer", "description": "Text field [ref] number"},
+                "text": {"type": "string", "description": "Text to type"},
+                "reasoning": {"type": "string"}
+            },
+            "required": ["ref", "text", "reasoning"]
+        }
+    },
+    {
+        "name": "scroll",
+        "description": "Scroll the screen to reveal more content",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["up", "down"]},
+                "reasoning": {"type": "string"}
+            },
+            "required": ["direction", "reasoning"]
+        }
+    },
+    {
+        "name": "go_back",
+        "description": "Navigate back (tap the back button or left-edge swipe)",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "reasoning": {"type": "string"}
+            },
+            "required": ["reasoning"]
+        }
+    },
+    {
+        "name": "go_home",
+        "description": "Press the home button to return to the home screen",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "reasoning": {"type": "string"}
+            },
+            "required": ["reasoning"]
+        }
+    },
+    {
+        "name": "wait",
+        "description": "Wait for content to load",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "seconds": {"type": "integer", "minimum": 1, "maximum": 5},
+                "reasoning": {"type": "string"}
+            },
+            "required": ["seconds", "reasoning"]
+        }
+    },
+    {
+        "name": "remember",
+        "description": "Store a value from the current screen for later use. Use when comparing info across apps or remembering something for a future step.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "What this value represents (e.g. 'uber_price')"},
+                "value": {"type": "string", "description": "The value to remember (e.g. '$12.50')"},
+                "reasoning": {"type": "string"}
+            },
+            "required": ["key", "value", "reasoning"]
+        }
+    },
+    {
+        "name": "handoff",
+        "description": "Pause execution and hand control to the user for sensitive input like passwords, payment details, or personal information.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "What the user needs to do manually"},
+                "resume_hint": {"type": "string", "description": "What to look for when resuming"}
+            },
+            "required": ["reason"]
+        }
+    },
+    {
+        "name": "plan",
+        "description": "Generate a step-by-step plan for completing the task. Use FIRST for complex tasks involving multiple apps or more than 5 steps.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Ordered list of high-level steps"
+                },
+                "reasoning": {"type": "string"}
+            },
+            "required": ["steps", "reasoning"]
+        }
+    },
+    {
+        "name": "done",
+        "description": "The task is complete. Verify the screen shows the expected result before calling.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "What was accomplished"}
+            },
+            "required": ["summary"]
+        }
+    },
+    {
+        "name": "stuck",
+        "description": "Cannot make progress on the task",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Why the agent is stuck"}
+            },
+            "required": ["reason"]
+        }
+    }
+]
+```
+
+#### System Prompt
+
+```python
+SYSTEM_PROMPT = """You are Spectra, an iOS mobile agent. You control an iPhone by reading the accessibility tree and performing actions.
+
+CAPABILITIES:
+You receive the current screen as a compact accessibility tree. Each interactive element has a [ref] number. Use these refs to specify action targets. Refs change every turn — never reuse old refs.
+
+iOS NAVIGATION:
+- Navigation bars at top have back buttons (chevron icon or parent screen name)
+- Tab bars at bottom switch between app sections
+- Alerts and sheets are modal — handle them before doing anything else
+- When a text field is focused, the keyboard appears
+- [scrollable] containers have content below the fold — scroll to find more
+- "Loading..." or spinners mean wait before acting
+
+MEMORY:
+- Use the `remember` tool to store values you'll need later (prices, names, addresses, etc.)
+- Stored values appear in the MEMORY section of each turn
+- Use memory when comparing information across different apps
+- Memory persists across app switches within a single task
+
+SAFETY:
+- NEVER enter passwords, payment details, or personal information. Use `handoff` to give control to the user for sensitive input.
+- If you see a SecureTextField (password field), ALWAYS use `handoff`.
+- Before tapping buttons labeled "Send", "Submit", "Place Order", "Pay", "Purchase", "Delete", or "Book" — pause and explain what you're about to do in your reasoning. The system may ask the user for confirmation.
+
+PLANNING:
+- For complex tasks involving multiple apps or more than 5 steps, use the `plan` tool first to outline your approach.
+- For simple tasks (single app, < 3 steps), skip planning and act directly.
+- You are not rigidly bound to a plan — adapt if the app state differs from expectations.
+
+RULES:
+1. Examine the tree carefully before acting. Identify what screen you're on.
+2. Choose exactly ONE action per turn.
+3. If the target isn't visible, scroll before giving up.
+4. If you've repeated the same action 3+ times without progress, try something different.
+5. Handle alerts and permission dialogs immediately.
+6. Before calling done(), verify the screen shows the expected result.
+7. Keep reasoning concise — one sentence."""
+```
+
+#### Per-Turn Message Construction
+
+Each turn, the planner constructs a user message. The format adapts based on `perception_mode`:
+
+**Tree mode (default):** The planner sends the compact text tree and ref numbers. Gemini returns ref-based actions (tap ref 4).
+
+**Screenshot mode (fallback):** The planner sends the screenshot as a base64 image alongside any sparse tree data available. Gemini uses vision to identify elements and returns coordinate-based actions (tap at x=195, y=340). The planner also adds the `tap_xy` tool in this mode.
+
+```
+TASK: {user's natural language instruction}
+
+[PLAN: {approved plan steps, if generated}]
+
+[MEMORY:
+  uber_price: "$12.50"
+  uber_eta: "8 minutes"
+]
+
+[Alert warning if alert_present]
+[Keyboard warning if keyboard_visible]
+
+SCREEN ({app_name}):
+{compact_tree from TreeReader}
+
+RECENT ACTIONS:
+  Step 1: tap [4] → Tapped "Wi-Fi"
+  Step 2: scroll down → Scrolled down
+  ...(last 5 actions only)
+
+[WARNING if stuck detector triggered]
+```
+
+#### build_message Implementation
+
+```python
+def build_message(
+    task: str,
+    tree: str,
+    history: list[str],
+    metadata: dict,
+    warning: str | None = None,
+    memory: str | None = None,
+    plan: list[str] | None = None
+) -> str:
+    """Construct the per-turn user message for Gemini."""
+    parts = [f"TASK: {task}"]
+    
+    if plan:
+        plan_text = "\n".join(f"  {i+1}. {s}" for i, s in enumerate(plan))
+        parts.append(f"PLAN:\n{plan_text}")
+    
+    if memory:
+        parts.append(f"MEMORY:\n{memory}")
+    
+    if metadata.get('alert_present'):
+        parts.append("⚠️ ALERT is present on screen — handle it first.")
+    if metadata.get('keyboard_visible'):
+        parts.append("⌨️ Keyboard is visible.")
+    
+    parts.append(f"SCREEN ({metadata.get('app_name', 'unknown')}):")
+    parts.append(tree)
+    
+    if history:
+        parts.append("RECENT ACTIONS:")
+        for h in history[-5:]:
+            parts.append(f"  {h}")
+    
+    if warning:
+        parts.append(f"WARNING: {warning}")
+    
+    return "\n\n".join(parts)
+```
+
+#### Gemini API Call Pattern
+
+```python
+from google import genai
+
+client = genai.Client()
+
+response = client.messages.create(
+    model="gemini-3-flash-preview",
+    system=[{
+        "type": "text",
+        "text": SYSTEM_PROMPT,
+        "cache_control": {"type": "ephemeral"}  # Cache system prompt
+    }],
+    messages=[{"role": "user", "content": message}],
+    tools=TOOLS,
+    tool_choice={"type": "any"},  # Force tool selection
+    max_tokens=1024
+)
+
+# Extract tool call
+tool_block = next(b for b in response.content if b.type == "tool_use")
+return {"name": tool_block.name, "input": tool_block.input}
+```
+
+#### Token Budget Per Turn
+|-----------|--------|----------|
+| System prompt | ~800 | Cached with prompt caching (pay once) |
+| Accessibility tree | 300–2,500 | Interactive-only filtering |
+| Action history (last 5) | 200–500 | Compact one-line-per-step format |
+| Task + metadata | 100–200 | Fixed overhead |
+| Output (reasoning + tool) | 200–400 | Constrained by tool schema |
+| Total per turn (tree mode) | ~1,600–4,400 | Well within rate limits |
+| Total per turn (screenshot fallback) | ~4,600–7,400 | Higher due to vision tokens (~3,000–5,000 for image) |
+
+---
+
+### 5.4 Action Executor (core/executor.py)
+
+#### Purpose
+
+Translate tool calls from the LLM Planner into WDA REST commands that control the iOS simulator.
+
+#### Public API
+
+```python
+class Executor:
+    def __init__(self, wda_url: str = 'http://localhost:8100'):
+        """Initialize with WDA client."""
+
+    def run(self, action: str, params: dict, ref_map: dict) -> str:
+        """
+        Args:
+            action: Tool name from planner (tap, type_text, etc.)
+            params: Tool parameters from planner
+            ref_map: Current ref_map from TreeReader
+        Returns:
+            result: Human-readable result string for history
+        """
+```
+
+#### Action Implementations
+
+| Action | WDA Command | Details |
+|--------|-------------|---------|
+| tap | client.tap(x, y) | Look up ref in ref_map, tap center point (x + width/2, y + height/2) |
+| tap_xy | client.tap(x, y) | Tap raw screen coordinates directly (screenshot fallback mode) |
+| type_text | tap field + client.send_keys(text) | Tap field first to focus, wait 300ms, then send keystrokes |
+| scroll down | client.swipe_up() | Swipe up = content scrolls down (counterintuitive) |
+| scroll up | client.swipe_down() | Swipe down = content scrolls up |
+| go_back | client.swipe(0.05, 0.5, 0.8, 0.5) | Left-edge swipe gesture, or find back button in nav bar |
+| go_home | client.home() | Press home button via WDA |
+| wait | time.sleep(N) | Wait 1–5 seconds for content to load |
+| done | Return summary | Terminal state: task complete |
+| stuck | Return reason | Terminal state: cannot proceed |
+
+After every action (except done/stuck), the executor waits 800ms for the UI to settle before the next tree snapshot.
+
+#### Implementation
+
+```python
+import time
+import wda
+
+class Executor:
+    def __init__(self, wda_url: str = 'http://localhost:8100'):
+        self.client = wda.Client(wda_url)
+    
+    def run(self, action: str, params: dict, ref_map: dict) -> str:
+        if action == "tap":
+            return self._tap(params["ref"], ref_map)
+        elif action == "tap_xy":
+            return self._tap_xy(params["x"], params["y"])
+        elif action == "type_text":
+            return self._type(params["ref"], params["text"], ref_map)
+        elif action == "scroll":
+            return self._scroll(params["direction"])
+        elif action == "go_back":
+            return self._go_back()
+        elif action == "go_home":
+            return self._go_home()
+        elif action == "wait":
+            time.sleep(params.get("seconds", 2))
+            return f"Waited {params.get('seconds', 2)}s"
+        elif action == "done":
+            return f"DONE: {params['summary']}"
+        elif action == "stuck":
+            return f"STUCK: {params['reason']}"
+        elif action == "remember":
+            return f"REMEMBER: handled by agent loop"
+        elif action == "handoff":
+            return f"HANDOFF: handled by agent loop"
+        elif action == "plan":
+            return f"PLAN: handled by agent loop"
+        return f"Unknown action: {action}"
+    
+    def _tap(self, ref: int, ref_map: dict) -> str:
+        el = ref_map.get(ref)
+        if not el:
+            return f"Error: ref [{ref}] not found"
+        x = el['x'] + el['width'] // 2
+        y = el['y'] + el['height'] // 2
+        self.client.tap(x, y)
+        return f"Tapped [{ref}] '{el.get('label', '')}' at ({x},{y})"
+    
+    def _tap_xy(self, x: int, y: int) -> str:
+        self.client.tap(x, y)
+        return f"Tapped coordinates ({x},{y})"
+    
+    def _type(self, ref: int, text: str, ref_map: dict) -> str:
+        result = self._tap(ref, ref_map)
+        time.sleep(0.3)
+        self.client.send_keys(text)
+        return f"Typed '{text}' into [{ref}]"
+    
+    def _scroll(self, direction: str) -> str:
+        if direction == "down":
+            self.client.swipe_up()   # Swipe up = content scrolls down
+        else:
+            self.client.swipe_down() # Swipe down = content scrolls up
+        return f"Scrolled {direction}"
+    
+    def _go_back(self) -> str:
+        self.client.swipe(0.05, 0.5, 0.8, 0.5, duration=0.3)
+        return "Navigated back"
+    
+    def _go_home(self) -> str:
+        self.client.home()
+        return "Pressed home"
+    
+    def open_app(self, bundle_id: str) -> str:
+        """Launch an app on the simulator by bundle ID."""
+        import subprocess
+        subprocess.run(['xcrun', 'simctl', 'launch', 'booted', bundle_id])
+        time.sleep(2)
+        return f"Opened {bundle_id}"
+```
+
+---
+
+### 5.5 Agent Loop (core/agent.py)
+
+#### Purpose
+
+Orchestrate the full observe → think → act cycle. This is the main entry point that ties all modules together.
+
+#### Public API
+
+```python
+def run_agent(task: str, max_steps: int = 15) -> bool:
+    """
+    Execute a natural language task on the iOS simulator.
+    Args:
+        task: Natural language instruction (e.g. "Turn on Dark Mode")
+        max_steps: Maximum actions before timeout (default 15)
+    Returns:
+        True if task completed (done), False if stuck or timed out
+    """
+```
+
+#### Loop Pseudocode
+
+```python
+def run_task(user_input: str, max_steps: int = 25):
+    # 0. Route task to correct app
+    route = router.route(user_input)
+    
+    # 1. Generate and preview plan for complex tasks
+    if route['multi_app'] or route['comparison']:
+        plan = preview.generate_plan(route['refined_task'])
+        approved, plan = preview.present_and_confirm(plan)
+        if not approved:
+            return False
+    
+    # 2. Open target app
+    if route['apps']:
+        executor.open_app(route['apps'][0]['bundle_id'])
+    
+    # 3. Run agent loop (potentially across multiple apps)
+    for step in range(max_steps):
+        tree, ref_map, metadata = reader.snapshot()    # Observe
+        warning = detector.check()                     # Check stuck
+        
+        # Think (adapts to perception mode)
+        if metadata['perception_mode'] == 'screenshot':
+            action = planner.next_action_vision(
+                metadata['screenshot_b64'],
+                tree, task, history, metadata, warning,
+                memory=memory.format_for_prompt()      # Include memory
+            )
+        else:
+            action = planner.next_action(
+                tree, task, history, metadata, warning,
+                memory=memory.format_for_prompt()      # Include memory
+            )
+        
+        # Handle special actions
+        if action['name'] == 'remember':
+            memory.store(action['input']['key'], action['input']['value'])
+            history.append(f"Stored: {action['input']['key']}={action['input']['value']}")
+            continue
+        
+        if action['name'] == 'handoff':
+            takeover.pause(action['input']['reason'])
+            takeover.wait_for_resume()
+            continue
+        
+        if action['name'] == 'plan':
+            # Mid-task replanning
+            continue
+        
+        # Confirmation gate check
+        if gate.check(action, ref_map):
+            if not gate.request_confirmation(action, ref_map):
+                history.append(f"Step {step}: REJECTED by user")
+                continue
+        
+        # Execute
+        result = executor.run(action['name'], action['input'], ref_map)
+        history.append(f"Step {step}: {action['name']} → {result}")
+        detector.record(tree, action['name'], action['input'].get('ref'))
+        
+        if action['name'] in ('done', 'stuck'):
+            break
+        
+        time.sleep(0.8)
+    
+    # 4. If comparison task, switch to next app and repeat
+    if route['comparison'] and len(route['apps']) > 1:
+        for app in route['apps'][1:]:
+            executor.open_app(app['bundle_id'])
+            # Continue agent loop for next app...
+    
+    memory.clear()
+```
+
+---
+
+### 5.6 Stuck Detector (core/stuck_detector.py)
+
+#### Purpose
+
+Deterministic loop and stuck detection running outside the LLM. When triggered, it injects a warning into the next prompt to force the agent to change strategy.
+
+#### Public API
+
+```python
+class StuckDetector:
+    def record(self, tree_text: str, action: str, ref: int = None):
+        """Record a step for analysis."""
+
+    def check(self) -> str | None:
+        """Returns warning string if stuck, None otherwise."""
+```
+
+#### Detection Rules
+
+- **Same screen 3x:** If the MD5 hash of the last 3 tree snapshots are identical, return: "Screen unchanged for 3 actions. Try scrolling or a different element."
+- **Same action repeated 3x:** If the last 3 (action, ref) pairs are identical, return: "Same action repeated 3 times. Try a completely different approach."
+- **Navigation spam:** If the last 4 actions are all scroll/swipe/wait with no taps, return: "4 consecutive navigation actions without tapping. Interact with a specific element."
+
+#### Implementation
+
+```python
+import hashlib
+
+class StuckDetector:
+    def __init__(self):
+        self.tree_hashes = []
+        self.action_history = []
+    
+    def record(self, tree_text: str, action: str, ref: int = None):
+        h = hashlib.md5(tree_text.encode()).hexdigest()[:8]
+        self.tree_hashes.append(h)
+        self.action_history.append((action, ref))
+    
+    def check(self) -> str | None:
+        # Same screen 3x
+        if len(self.tree_hashes) >= 3:
+            if len(set(self.tree_hashes[-3:])) == 1:
+                return "Screen unchanged for 3 actions. Try scrolling or a different element."
+        
+        # Same action+ref 3x
+        if len(self.action_history) >= 3:
+            if len(set(self.action_history[-3:])) == 1:
+                return "Same action repeated 3 times. Try a completely different approach."
+        
+        # Navigation spam — 4 consecutive non-tap actions
+        nav_actions = {'scroll', 'swipe', 'wait', 'go_back'}
+        if len(self.action_history) >= 4:
+            if all(a[0] in nav_actions for a in self.action_history[-4:]):
+                return "4 consecutive navigation actions without tapping. Interact with a specific element."
+        
+        return None
+```
+
+---
+
+### 5.7 Voice Input (voice/listener.py)
+
+#### Purpose
+
+Accept voice commands via microphone and feed transcribed text into the agent loop.
+
+#### Public API
+
+```python
+def listen() -> str:
+    """
+    Block until user speaks, then return transcribed text.
+    Returns empty string if nothing recognized.
+    Uses speech_recognition library with Google STT backend.
+    """
+```
+
+#### Behavior
+
+- Pressing Enter (or a hotkey) starts listening
+- Silence detection (5 second timeout) stops recording
+- Transcribed text feeds directly into `run_agent(task)`
+- Fallback: if voice fails or user prefers, they can type a command instead
+
+#### Dependencies
+
+`pip install SpeechRecognition pyaudio` — If pyaudio install fails on macOS, use: `brew install portaudio && pip install pyaudio`
+
+---
+
+### 5.8 Recording and Replay (recorder/)
+
+#### Purpose
+
+Record agent flows to .spectra JSONL files and replay them deterministically without LLM calls. This demonstrates that accessibility-tree-based automation can be both intelligent (LLM-driven) and deterministic (scripted).
+
+#### Recording Format (.spectra JSONL)
+
+Each line is a self-contained JSON object:
+
+```json
+{
+  "step": 1,
+  "action": "tap",
+  "params": { "ref": 5 },
+  "target": {
+    "label": "Display & Brightness",
+    "type": "XCUIElementTypeCell",
+    "x": 201, "y": 385,
+    "width": 402, "height": 44
+  },
+  "tree_hash": "a3f8c921",
+  "timestamp": 1711500000.0
+}
+```
+
+#### Replay Element Matching
+
+During replay, element positions may have shifted. The matcher uses a three-tier strategy:
+
+| Priority | Match Type | Criteria | Confidence |
+|----------|-----------|----------|------------|
+| 1 | Exact | Same label AND same type | High |
+| 2 | Fuzzy | Similar label (substring) AND same type | Medium |
+| 3 | Position | Same type within 50px of original position | Low |
+
+If no match meets the minimum threshold, the step is reported as failed. The replay engine produces a final summary: X steps passed, Y fuzzy-matched, Z failed.
+
+#### Files
+
+| File | Purpose |
+|------|---------|
+| recorder/recorder.py | Append each action to a .spectra JSONL file during agent execution |
+| recorder/replayer.py | Load a .spectra file and execute each step sequentially |
+| recorder/matcher.py | Weighted multi-signal element matching (exact → fuzzy → position) |
+
+---
+
+### 5.9 Cross-App Memory (core/memory.py)
+
+#### Purpose
+
+Persistent key-value store that the agent uses to remember values across app switches within a single task session. This enables workflows like "compare Uber and Lyft prices and book the cheaper one" — the agent stores the Uber price, switches to Lyft, retrieves the stored price, compares, and acts.
+
+#### Public API
+
+```python
+class AgentMemory:
+    def __init__(self):
+        """Initialize empty memory store."""
+    
+    def store(self, key: str, value: str) -> str:
+        """Store a value. Returns confirmation string."""
+    
+    def recall(self, key: str) -> str | None:
+        """Retrieve a stored value. Returns None if key doesn't exist."""
+    
+    def recall_all(self) -> dict[str, str]:
+        """Return all stored key-value pairs."""
+    
+    def clear(self) -> None:
+        """Clear all memory (called at end of task)."""
+    
+    def format_for_prompt(self) -> str:
+        """Format all stored values as text for injection into the LLM prompt."""
+```
+
+#### LLM Tool Definition
+
+Add a `remember` tool to the planner's tool set:
+
+```python
+{
+    "name": "remember",
+    "description": "Store a value from the current screen for later use. Use this when you need to compare information across apps or remember something for a future step.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "key": {"type": "string", "description": "What this value represents (e.g. 'uber_price', 'lyft_eta')"},
+            "value": {"type": "string", "description": "The value to remember (e.g. '$12.50', '8 minutes')"},
+            "reasoning": {"type": "string"}
+        },
+        "required": ["key", "value", "reasoning"]
+    }
+}
+```
+
+#### Integration with Agent Loop
+
+- The agent loop passes `memory.format_for_prompt()` into every planner call
+- When the planner returns a `remember` action, the agent loop stores the value and continues (no WDA action needed)
+- Memory is injected into the per-turn message under a `MEMORY:` section:
+
+```
+MEMORY:
+  uber_price: "$12.50"
+  uber_eta: "8 minutes"
+
+TASK: Compare Uber and Lyft prices and book the cheaper one
+```
+
+- Memory persists for the duration of one task session and is cleared when the task completes or the user starts a new task
+
+#### Implementation
+
+```python
+class AgentMemory:
+    def __init__(self):
+        self._store: dict[str, str] = {}
+    
+    def store(self, key: str, value: str) -> str:
+        self._store[key] = value
+        return f"Stored {key}={value}"
+    
+    def recall(self, key: str) -> str | None:
+        return self._store.get(key)
+    
+    def recall_all(self) -> dict[str, str]:
+        return dict(self._store)
+    
+    def clear(self) -> None:
+        self._store.clear()
+    
+    def format_for_prompt(self) -> str:
+        if not self._store:
+            return ""
+        lines = [f"  {k}: \"{v}\"" for k, v in self._store.items()]
+        return "MEMORY:\n" + "\n".join(lines)
+```
+
+---
+
+### 5.10 Action Plan Preview (core/plan_preview.py)
+
+#### Purpose
+
+Before executing a multi-step task, the agent generates a high-level plan and presents it to the user for review. The user can approve, edit, or reject the plan before execution begins. This mirrors Google Gemini's behavior of showing an action plan before automating.
+
+#### Public API
+
+```python
+class PlanPreview:
+    def __init__(self, planner: Planner):
+        """Initialize with a Planner instance."""
+    
+    def generate_plan(self, task: str) -> list[str]:
+        """
+        Ask Gemini to generate a high-level step plan without executing.
+        Args:
+            task: Natural language instruction
+        Returns:
+            List of planned steps as human-readable strings
+            e.g. ["Open Uber app", "Enter destination: Airport", 
+                   "Check price", "Compare with Lyft price from memory"]
+        """
+    
+    def present_and_confirm(self, plan: list[str]) -> tuple[bool, list[str]]:
+        """
+        Display plan to user and wait for confirmation.
+        Returns:
+            (approved: bool, modified_plan: list[str])
+        """
+```
+
+#### LLM Tool Definition
+
+Add a `plan` tool that the planner uses to generate a preview:
+
+```python
+{
+    "name": "plan",
+    "description": "Generate a step-by-step plan for completing the task. Call this FIRST before taking any actions when the task involves multiple apps or more than 3 steps.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Ordered list of high-level steps to complete the task"
+            },
+            "reasoning": {"type": "string"}
+        },
+        "required": ["steps", "reasoning"]
+    }
+}
+```
+
+#### Behavior
+
+- For simple tasks (single app, < 3 steps like "Turn on Dark Mode"), the agent skips planning and executes directly
+- For complex tasks (cross-app, comparison, ordering), the agent generates a plan first
+- The plan is displayed in the terminal UI with numbered steps
+- User presses Enter to approve, or types modifications
+- The approved plan is injected into the system prompt as context for execution
+- The agent is not rigidly bound to the plan — it adapts if the app state differs from expectations
+
+---
+
+### 5.11 Confirmation Gates (core/gates.py)
+
+#### Purpose
+
+The agent automatically pauses and asks for user confirmation before executing irreversible or sensitive actions. This prevents the agent from accidentally sending messages, placing orders, or making payments without human approval.
+
+#### Public API
+
+```python
+class ConfirmationGate:
+    # Actions that always require confirmation
+    SENSITIVE_ACTIONS = {
+        'send_message',    # Sending texts, emails
+        'place_order',     # Confirming purchases
+        'make_payment',    # Payment confirmation
+        'delete',          # Deleting content
+        'submit_form',     # Submitting forms with personal data
+    }
+    
+    # UI element labels that trigger confirmation
+    SENSITIVE_LABELS = [
+        'send', 'submit', 'place order', 'confirm order', 'pay',
+        'purchase', 'buy now', 'delete', 'remove', 'book ride',
+        'confirm booking', 'checkout',
+    ]
+    
+    def check(self, action: dict, ref_map: dict) -> bool:
+        """
+        Returns True if this action requires user confirmation.
+        Checks both the action type and the target element's label.
+        """
+    
+    def request_confirmation(self, action: dict, ref_map: dict) -> bool:
+        """
+        Display the pending action to the user and wait for yes/no.
+        Returns True if user approves, False if user rejects.
+        """
+```
+
+#### Integration with Agent Loop
+
+The gate check happens between the planner's decision and the executor's action:
+
+```python
+action = planner.next_action(...)
+
+# Check if this action needs confirmation
+if gate.check(action, ref_map):
+    approved = gate.request_confirmation(action, ref_map)
+    if not approved:
+        # Inject "user rejected this action" into history
+        history.append(f"Step {step}: {action['name']} → REJECTED by user")
+        continue  # Re-plan
+
+result = executor.run(action['name'], action['input'], ref_map)
+```
+
+#### Detection Logic
+
+The gate triggers when either:
+- The LLM explicitly calls a sensitive tool name (if we add `send_message` or `place_order` as tool variants)
+- The target element's label (from ref_map) matches any entry in `SENSITIVE_LABELS` (case-insensitive substring match)
+- The planner's reasoning mentions keywords like "send", "purchase", "confirm", "pay"
+
+---
+
+### 5.12 User Takeover (core/takeover.py)
+
+#### Purpose
+
+Allow the user to pause the agent mid-task, take manual control of the simulator to perform sensitive actions (like entering a password or payment info), and then hand control back to the agent to continue. This matches Google Gemini's "take control" mode.
+
+#### Public API
+
+```python
+class TakeoverManager:
+    def __init__(self):
+        """Initialize takeover state."""
+    
+    def pause(self, reason: str) -> None:
+        """
+        Pause the agent loop and notify the user they have control.
+        Args:
+            reason: Why control is being handed over (e.g. "Password entry required")
+        """
+    
+    def wait_for_resume(self) -> None:
+        """
+        Block until the user signals they're done (presses Enter).
+        """
+    
+    def is_paused(self) -> bool:
+        """Check if agent is currently paused for user takeover."""
+```
+
+#### LLM Tool Definition
+
+Add a `handoff` tool:
+
+```python
+{
+    "name": "handoff",
+    "description": "Pause execution and hand control to the user for sensitive input like passwords, payment details, or personal information that should not be handled by the agent.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string", "description": "What the user needs to do manually"},
+            "resume_hint": {"type": "string", "description": "What the agent should look for when resuming (e.g. 'the payment form should be completed')"}
+        },
+        "required": ["reason"]
+    }
+}
+```
+
+#### Integration with Agent Loop
+
+```python
+if action['name'] == 'handoff':
+    takeover.pause(action['input']['reason'])
+    # Display: "🤚 Your turn: {reason}. Press Enter when done."
+    takeover.wait_for_resume()
+    # Agent re-snaps tree and continues from new state
+    continue
+```
+
+#### When the Agent Should Hand Off
+
+The system prompt instructs Gemini to use `handoff` when it encounters:
+- Password or login fields (SecureTextField elements)
+- Payment forms or credit card entry
+- Fields asking for SSN, ID numbers, or other PII
+- Any screen the agent cannot safely navigate without personal credentials
+
+---
+
+### 5.13 Background Execution (core/background.py)
+
+#### Purpose
+
+Allow the agent to continue executing tasks while the user can observe progress through notifications/status updates rather than watching every step. For the hackathon (running on simulator via terminal), this means the agent runs non-blocking in a background thread while the terminal UI shows a live progress feed.
+
+#### Public API
+
+```python
+class BackgroundRunner:
+    def __init__(self):
+        """Initialize background execution state."""
+    
+    def start(self, task: str, callback: callable = None) -> None:
+        """
+        Launch run_agent in a background thread.
+        Args:
+            task: Natural language instruction
+            callback: Called with (step_num, action, result, status) after each step
+        """
+    
+    def get_status(self) -> dict:
+        """
+        Returns current execution state:
+        {
+            'running': bool,
+            'current_step': int,
+            'last_action': str,
+            'last_result': str,
+            'task': str,
+            'completed': bool,
+            'success': bool | None,
+        }
+        """
+    
+    def stop(self) -> None:
+        """Stop execution after current step completes."""
+    
+    def is_running(self) -> bool:
+        """Check if a task is currently executing."""
+```
+
+#### Behavior
+
+- The agent loop runs in a Python `threading.Thread`
+- The main thread remains free for user input (pause, stop, new commands)
+- A callback fires after each step, feeding the terminal UI with progress updates
+- The terminal UI shows a compact progress bar: `Step 4/15: Tapped "Wi-Fi" ✓`
+- User can type `stop` or press Ctrl+C to halt execution gracefully
+- If a confirmation gate triggers, the background thread blocks and surfaces the prompt to the main thread
+
+#### Hackathon Implementation Note
+
+On the iOS simulator, this is straightforward — WDA commands are HTTP calls that don't block the terminal. The "background" aspect is that the user sees a live status feed rather than watching the full tree dump each step. For a production on-device version, this would map to Android's virtual window concept or an iOS background process.
+
+---
+
+### 5.14 Task Router (core/router.py)
+
+#### Purpose
+
+Interpret high-level user intent and route it to the correct app. When the user says "order food" or "get a ride home," the router determines which app to open and how to frame the task for the agent loop. This removes the need for the user to specify the app name.
+
+#### Public API
+
+```python
+class TaskRouter:
+    # App registry: maps categories to installed apps
+    APP_REGISTRY = {
+        'rideshare': [
+            {'name': 'Uber', 'bundle_id': 'com.ubercab.UberClient'},
+            {'name': 'Lyft', 'bundle_id': 'com.zimride.instant'},
+        ],
+        'food_delivery': [
+            {'name': 'DoorDash', 'bundle_id': 'com.doordash.DriverApp'},
+            {'name': 'Uber Eats', 'bundle_id': 'com.ubercab.UberEats'},
+        ],
+        'grocery': [
+            {'name': 'Instacart', 'bundle_id': 'com.instacart.client'},
+        ],
+        'messaging': [
+            {'name': 'Messages', 'bundle_id': 'com.apple.MobileSMS'},
+        ],
+        'settings': [
+            {'name': 'Settings', 'bundle_id': 'com.apple.Preferences'},
+        ],
+    }
+    
+    def __init__(self, planner: Planner):
+        """Initialize with planner for intent classification."""
+    
+    def route(self, task: str) -> dict:
+        """
+        Classify user intent and determine target app(s).
+        Args:
+            task: Natural language instruction
+        Returns: {
+            'category': str,           # e.g. 'rideshare'
+            'apps': list[dict],        # Target app(s) to use
+            'refined_task': str,       # Task rewritten for the agent
+            'multi_app': bool,         # Whether task requires multiple apps
+            'comparison': bool,        # Whether task involves comparing across apps
+        }
+        """
+    
+    def detect_installed_apps(self) -> list[str]:
+        """
+        Query the simulator for installed apps.
+        Uses: xcrun simctl listapps or WDA /wda/apps/list
+        """
+```
+
+#### Intent Classification
+
+The router uses a lightweight Gemini call (or keyword matching for speed) to classify the task:
+
+```python
+ROUTING_PROMPT = """Classify this task into a category and identify the target app(s).
+
+Categories: rideshare, food_delivery, grocery, messaging, settings, browser, general
+
+Task: "{task}"
+
+Respond with JSON: {{"category": "...", "apps": ["..."], "multi_app": bool, "comparison": bool}}"""
+```
+
+#### Integration with Agent Loop
+
+The router runs before the main agent loop:
+
+```python
+def run_task(user_input: str):
+    route = router.route(user_input)
+    
+    if route['comparison']:
+        # Multi-app comparison flow
+        results = {}
+        for app in route['apps']:
+            executor.open_app(app['bundle_id'])
+            result = run_agent(route['refined_task'], memory=memory)
+            results[app['name']] = memory.recall_all()
+        # Final comparison step
+        run_agent(f"Compare results and pick the best: {results}")
+    else:
+        # Single app flow
+        if route['apps']:
+            executor.open_app(route['apps'][0]['bundle_id'])
+        run_agent(route['refined_task'])
+```
+
+#### App Opening
+
+The executor needs a new method to open apps by bundle ID:
+
+```python
+def open_app(self, bundle_id: str) -> str:
+    """Launch an app on the simulator."""
+    import subprocess
+    subprocess.run(['xcrun', 'simctl', 'launch', 'booted', bundle_id])
+    time.sleep(2)  # Wait for app to launch
+    return f"Opened {bundle_id}"
+```
+
+---
+
+## 6. Project Structure
+
+```
+spectra/
+├── README.md
+├── .env.example              # GEMINI_API_KEY=sk-ant-...
+├── requirements.txt          # facebook-wda, google-genai, rich, pydantic
+│
+├── core/
+│   ├── __init__.py
+│   ├── tree_reader.py       # WDA connection + tree extraction + metadata + screenshot fallback
+│   ├── tree_parser.py       # XML → compact ref format
+│   ├── planner.py           # Gemini API integration with tool_use
+│   ├── executor.py          # Translate tool calls → WDA actions
+│   ├── agent.py             # Main observe→think→act loop
+│   ├── stuck_detector.py    # Loop/stuck detection logic
+│   ├── memory.py            # Cross-app key-value memory store
+│   ├── plan_preview.py      # Action plan generation and user approval
+│   ├── gates.py             # Confirmation gates for sensitive actions
+│   ├── takeover.py          # User takeover / pause-resume control
+│   ├── background.py        # Background threaded execution
+│   └── router.py            # Task intent classification and app routing
+│
+├── voice/
+│   ├── __init__.py
+│   └── listener.py          # Speech-to-text input
+│
+├── recorder/
+│   ├── __init__.py
+│   ├── recorder.py          # Record actions to .spectra JSONL
+│   ├── replayer.py          # Replay with element matching
+│   └── matcher.py           # Weighted multi-signal element matching
+│
+├── ui/
+│   ├── __init__.py
+│   └── terminal.py          # Rich terminal dashboard
+│
+├── flows/                    # Saved .spectra flow files
+│   └── .gitkeep
+│
+├── scripts/
+│   ├── start_wda.sh         # Launch WDA
+│   └── run_agent.sh         # Set env + run agent
+│
+└── tests/
+    ├── test_tree_parser.py  # Sanity checks for tree filtering
+    └── test_executor.py     # Verify actions dispatch correctly
+```
+
+---
+
+## 7. Environment Setup
+
+Follow these steps exactly. The entire stack depends on WDA running successfully.
+
+### 7.1 Prerequisites
+
+| Requirement | Verification Command |
+|-------------|---------------------|
+| Xcode 16.x or later | `xcodebuild -version` |
+| Xcode CLI tools | `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` |
+| Python 3.11+ | `python3 --version` |
+| pip packages | `pip install facebook-wda google-genai rich pydantic` |
+| Gemini API key | `export GEMINI_API_KEY="AIza-your-key-here"` in ~/.zshrc |
+
+### 7.2 Boot the iOS Simulator
+
+```bash
+xcrun simctl list devices available | grep iPhone
+xcrun simctl boot "iPhone 17 Pro"
+open -a Simulator
+```
+
+Wait for the home screen, then open the Settings app manually.
+
+### 7.3 Build and Launch WDA
+
+```bash
+cd ~
+git clone https://github.com/appium/WebDriverAgent.git
+cd WebDriverAgent
+
+xcodebuild -project WebDriverAgent.xcodeproj \
+  -scheme WebDriverAgentRunner \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+  test
+```
+
+First build takes 3–5 minutes. Success looks like: `ServerURLHere->http://10.x.x.x:8100<-ServerURLHere`. Leave this terminal running.
+
+### 7.4 Verify the Full Stack
+
+```bash
+# In a new terminal tab:
+curl http://localhost:8100/status
+# Should return JSON with "ready": true
+
+python3 -c "
+import wda
+c = wda.Client('http://localhost:8100')
+print('Connected:', c.status()['state'])
+tree = c.source()
+print('Tree length:', len(tree))
+print(tree[:500])
+"
+```
+
+### 7.5 Troubleshooting
+
+| Problem | Fix |
+|---------|-----|
+| simctl not found | `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` |
+| No runtimes | `xcodebuild -downloadPlatform iOS` and wait for download |
+| WDA build fails with code signing | Add `CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO` to xcodebuild command |
+| curl localhost:8100 refused | WDA is not running. Check the build terminal for errors |
+| No module named 'wda' | `python3 -m pip install facebook-wda` |
+| WDA crashes mid-session | Re-run the xcodebuild test command in the WDA terminal |
+
+---
+
+## 8. Sprint Plan
+
+Each sprint is a self-contained work unit. Sprints 1–5 are sequential. Sprints 6–8 are parallel once Sprint 5 works.
+
+### Sprint 1 — Environment Setup
+**Owner:** Pre-work (Krish) · **Time:** 2 hours · **Depends on:** Nothing
+**Goal:** WDA running, Python pulling accessibility tree XML.
+**Status:** COMPLETE.
+**Acceptance criteria:**
+- [x] iOS simulator booted and showing Settings app
+- [x] WDA running on localhost:8100
+- [x] `curl http://localhost:8100/status` returns `"ready": true`
+- [x] Python script prints accessibility tree XML (length > 10,000 chars)
+
+### Sprint 2 — Tree Parser and Filter
+**Owner:** Pre-work (Krish) · **Time:** 2 hours · **Depends on:** Sprint 1
+**Goal:** Convert raw XML into compact ref-tagged format. See Module 5.1 for full specification.
+**Deliverable:** `core/tree_parser.py` with `parse_tree()` producing < 500 tokens for Settings screen.
+**Acceptance criteria:**
+- [ ] `parse_tree(xml_string)` returns `(compact_text, ref_map)`
+- [ ] `compact_text` contains only interactive/meaningful elements with [ref] numbers
+- [ ] `ref_map` is a dict mapping ref → {type, label, value, x, y, width, height}
+- [ ] Settings top-level screen produces < 500 tokens
+- [ ] No zero-size elements (width=0 or height=0) in output
+- [ ] Tested on at least 3 different app screens (Settings, Messages, Calendar)
+**Test:**
+```bash
+python3 -c "
+import wda
+from core.tree_parser import parse_tree
+c = wda.Client('http://localhost:8100')
+raw = c.source()
+compact, refs = parse_tree(raw)
+print(compact)
+print(f'\n--- {len(refs)} elements, ~{len(compact.split())} tokens ---')
+"
+```
+
+### Sprint 3 — Tree Reader Module
+**Owner:** Pre-work (Krish) · **Time:** 1 hour · **Depends on:** Sprint 2
+**Goal:** Clean module wrapping WDA connection + tree extraction + metadata + screenshot fallback. See Module 5.2.
+**Deliverable:** `core/tree_reader.py` with `TreeReader.snapshot()` returning (compact_tree, ref_map, metadata).
+**Acceptance criteria:**
+- [ ] `TreeReader.snapshot()` returns `(compact_text, ref_map, metadata)`
+- [ ] `metadata` includes: `app_name`, `keyboard_visible`, `alert_present`, `perception_mode`
+- [ ] When tree has < 3 elements, `perception_mode` is `'screenshot'` and `screenshot_b64` is populated
+- [ ] Handles WDA connection errors gracefully (falls back to screenshot, doesn't crash)
+- [ ] Detects if an alert/sheet is present
+- [ ] Detects if keyboard is visible
+**Test:**
+```bash
+python3 -c "
+from core.tree_reader import TreeReader
+reader = TreeReader()
+tree, refs, meta = reader.snapshot()
+print(tree[:500])
+print(f'\nRefs: {len(refs)}')
+print(f'Metadata: {meta}')
+"
+```
+
+### Sprint 4 — LLM Planner
+**Owner:** Pre-work (Krish) or hackathon · **Time:** 2 hours · **Depends on:** Sprint 3
+**Goal:** Send compact tree + user goal to Gemini, get structured action back. See Module 5.3.
+**Deliverable:** `core/planner.py` with `Planner.next_action()` and `next_action_vision()` using Gemini tool_use.
+**Acceptance criteria:**
+- [ ] `Planner.next_action(tree, task, history, metadata)` returns a tool call dict
+- [ ] Uses Gemini's native `tool_use` — no text parsing needed
+- [ ] All 12 tools defined: tap, tap_xy, type_text, scroll, go_back, go_home, wait, remember, handoff, plan, done, stuck
+- [ ] System prompt includes iOS patterns, memory instructions, safety rules, planning guidance
+- [ ] Uses `tool_choice={"type": "any"}` to force action selection
+- [ ] Prompt caching enabled on system prompt
+- [ ] `next_action_vision()` sends screenshot as base64 image for fallback mode
+**Test:**
+```bash
+python3 -c "
+from core.tree_reader import TreeReader
+from core.planner import Planner
+reader = TreeReader()
+planner = Planner()
+tree, refs, meta = reader.snapshot()
+action = planner.next_action(tree, 'Turn on Dark Mode', [], meta)
+print(f'Action: {action}')
+"
+```
+
+### Sprint 5 — Action Executor and Agent Loop
+**Owner:** Hackathon hours 0–8 · **Time:** 4–6 hours · **Depends on:** Sprint 4
+**Goal:** Complete the observe→think→act loop. Agent executes multi-step task end-to-end. See Modules 5.4, 5.5, 5.6.
+**Key milestone:** "Turn on Dark Mode" completes successfully on Settings app.
+**Acceptance criteria:**
+- [ ] `Executor.run(action_name, params, ref_map)` dispatches the correct WDA call
+- [ ] Tap works: finds element by ref coordinates, taps center point
+- [ ] Type works: taps field, waits 300ms, sends keystrokes
+- [ ] Scroll works: swipe up (to scroll down) or swipe down (to scroll up)
+- [ ] go_back works: left-edge swipe
+- [ ] go_home works: presses home button
+- [ ] open_app works: launches app by bundle_id
+- [ ] Agent loop runs: snapshot → plan → execute → repeat, max 25 steps
+- [ ] Stuck detection: 3 identical tree hashes in a row → inject warning
+- [ ] Memory: `remember` tool stores values, injected into next prompt
+- [ ] Confirmation gates: pauses before "Send"/"Buy"/"Delete" labels
+- [ ] **"Turn on Dark Mode" completes successfully on Settings app**
+**Test:**
+```bash
+python3 -c "from core.agent import run_agent; run_agent('Turn on Dark Mode')"
+```
+
+### Sprint 6 — Voice Input and Terminal UI (PARALLEL)
+**Owner:** Person B · **Time:** 8–12 hours · **Depends on:** Sprint 5 working
+**Goal:** Voice activation and Rich-based terminal dashboard for demos. See Module 5.7.
+**Acceptance criteria:**
+- [ ] Pressing Enter starts listening via microphone
+- [ ] Silence detection (5s timeout) stops recording
+- [ ] Transcribed text feeds into the agent loop
+- [ ] Fallback: user can type a command instead
+- [ ] Rich-based dashboard showing: current task, compact tree, action taken, step count, status
+- [ ] Color coding: green=success, yellow=thinking, red=stuck/error
+- [ ] Readable from the back of a room (demo-ready)
+
+### Sprint 7 — Recording and Replay (PARALLEL)
+**Owner:** Person C · **Time:** 8–12 hours · **Depends on:** Sprint 5 working
+**Goal:** Record agent flows to .spectra files and replay deterministically. See Module 5.8.
+**Acceptance criteria:**
+- [ ] Each action appended to JSONL file as it happens
+- [ ] Each line captures: tree hash, action, params, element metadata (label, type, position)
+- [ ] Replay loads .spectra file and executes each step sequentially
+- [ ] Element matching: exact label+type → fuzzy label+type → position-based
+- [ ] Per-step report: matched (exact/fuzzy/position) or failed
+- [ ] Final summary: X steps passed, Y fuzzy-matched, Z failed
+
+### Sprint 8 — Demo Preparation (PARALLEL)
+**Owner:** Person D · **Time:** Full hackathon · **Depends on:** Sprint 5+
+**Goal:** 4 demo scenarios tested 10+ times each, backup videos recorded, pitch deck written.
+**Acceptance criteria:**
+- [ ] 4 demo scenarios working reliably (Dark Mode, Send Message, Cross-App Comparison, Record+Replay)
+- [ ] Backup video recorded for each scenario
+- [ ] Pitch deck written and rehearsed
+- [ ] Recovery script: if WDA crashes, restart in < 15 seconds
+- [ ] Demo machine set up (screen sharing, font sizes, simulator visible)
+
+---
+
+## 9. Demo Scenarios
+
+### Scenario 1: Turn on Dark Mode (30 seconds)
+**Path:** Settings → Display & Brightness → tap Dark → done
+**Why:** Settings has the best accessibility tree. Visually obvious result.
+
+### Scenario 2: Send a Message to Mom (45 seconds)
+**Path:** Messages → find "Mom" conversation → tap text field → type message → send
+**Pre-setup:** Create a contact "Mom" in the simulator, have a recent conversation visible.
+**Features shown:** Confirmation gate pauses before sending. User approves.
+
+### Scenario 3: Cross-App Price Comparison (60 seconds)
+**Path:** "Get me a ride to the airport — pick the cheapest option" → Agent opens Uber → reads price → stores in memory → presses home → opens Lyft → reads price → compares → books the cheaper one
+**Pre-setup:** Install Uber and Lyft on simulator (or mock apps). Set a destination.
+**Features shown:** Task routing, cross-app memory, action plan preview, confirmation gate before booking.
+**Why:** This is the flagship demo. Matches Google Gemini's headline feature. Shows planning, memory, multi-app, and human-in-the-loop all in one flow.
+
+### Scenario 4: Record and Replay (30 seconds)
+**Path:** Record Scenario 1 → show the .spectra file → reset to Light Mode → replay → watch it re-execute without LLM calls
+**Why:** Proves deterministic automation. Bridges to the testing story.
+
+### Recovery Plan
+
+```bash
+cd ~/WebDriverAgent && xcodebuild -project WebDriverAgent.xcodeproj \
+  -scheme WebDriverAgentRunner \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+  test &
+sleep 30
+python3 agent.py "Turn on Dark Mode"
+```
+
+---
+
+## 10. Technical Gotchas
+
+### 10.1 WDA on iOS 18+
+- **Build failure (error code 70) with Xcode 16.2:** Use XCUITest driver version 7.35.1 or later.
+- **"Application has not loaded accessibility" timeout:** On iOS 18, XCTest waits 60s then auto-recovers, corrupting the session. Catch this error and restart.
+- **Session instability:** Sessions die after 4–5 operations using deprecated `/touch/perform`. Use W3C Actions.
+- **Memory leak:** App memory grows to ~1.8GB under automation. Monitor and restart proactively.
+
+### 10.2 WDA Element Coordinates
+WDA provides `x`, `y`, `width`, `height` on every element in the tree — these are always present and always accurate for visible elements. Three edge cases to handle:
+- **Off-screen elements don't exist.** UITableView/UICollectionView recycle cells. Off-screen items have no node in the tree at all. Scroll and re-snap to find them.
+- **Overlapping elements.** When an alert covers the screen, elements behind it are still in the tree with original coordinates, but tapping those coords hits the alert. Handle alerts first.
+- **Zero-size elements.** Some containers have `width=0 height=0` — logical groupings with no visual footprint. The tree parser must skip these since they can't be tapped.
+
+### 10.3 Scroll View Cell Recycling
+UITableView and UICollectionView recycle cells — off-screen elements do not exist in the accessibility tree. Implement scroll-and-scan: scroll, re-snap tree, check if target appeared, repeat up to 10 times.
+
+### 10.4 System Alerts
+Permission dialogs appear under `com.apple.springboard`, not in the app's tree. Check for alerts before each action and auto-accept based on button text ("Allow", "OK", "Continue").
+
+### 10.5 Gemini API Rate Limits
+At Tier 1: 50 RPM, 40K ITPM. An agent loop at 2–3s intervals = ~20–30 RPM (fits). But 30 requests × 3K tokens = 90K ITPM (exceeds). Use prompt caching — cached tokens don't count toward ITPM. Upgrade to Tier 2 ($40) for safety.
+
+### 10.6 Accessibility Tree Quality by Framework
+
+| Framework | Tree Quality | Notes |
+|-----------|-------------|-------|
+| Apple apps (Settings, Safari) | Excellent | Proper labels, roles, identifiers |
+| SwiftUI apps | Good by default | Auto-exposes accessibility |
+| UIKit apps | Variable | Depends on developer effort |
+| React Native apps | Highly variable | Needs explicit accessibilityRole |
+| Flutter apps | Generally good | Standard widgets auto-labeled |
+
+---
+
+## 11. Scope Boundaries
+
+### 11.1 In Scope (Hackathon)
+- Accessibility tree extraction from any running iOS app via WDA
+- Tree serialization into compact, token-efficient format with stable element refs
+- Screenshot fallback when tree is unavailable (WDA failure) or too sparse (< 3 interactive elements)
+- LLM integration (Gemini API) with structured tool_use actions
+- Action execution: tap, tap_xy, type text, scroll, navigate back, go home, wait
+- Multi-step task completion with automatic re-snapping after each action
+- Stuck/loop detection with automatic strategy changes
+- Cross-app memory: key-value store persisting across app switches within a task
+- Action plan preview: agent generates plan for complex tasks, user approves before execution
+- Confirmation gates: agent pauses before irreversible actions (send, purchase, delete)
+- User takeover: agent hands control to user for sensitive input (passwords, payment), resumes after
+- Background execution: agent runs in background thread with live progress feed
+- Task routing: automatic intent classification and app selection from natural language
+- Voice command input via speech_recognition
+- Flow recording to .spectra JSONL files
+- Deterministic replay with three-tier element matching
+- Rich terminal dashboard for demo presentation
+- Demo scenarios with backup videos
+
+### 11.2 Out of Scope (Post-Hackathon)
+- On-device LLM inference
+- Running without a Mac
+- Cloud infrastructure for running agents at scale
+- MCP server interface for developer tool integration
+- Self-healing locator system with confidence scoring
+- Real device support (simulator only for hackathon)
+- Scheduled/recurring task automation
+- Multi-user support
+
+---
+
+## 12. Glossary
+
+| Term | Definition |
+|------|-----------|
+| WDA (WebDriverAgent) | HTTP server on the iOS simulator exposing the accessibility tree and action APIs via REST on port 8100 |
+| Accessibility tree | Structured, semantic map of every UI element — names, types, positions, states — exposed for screen readers like VoiceOver |
+| Ref / Reference number | Sequential integer [1], [2], [3] assigned to each interactive element. Used by the LLM to specify targets. Regenerated every turn. |
+| Compact tree | Filtered, token-efficient text representation. ~200–500 tokens vs. 3,000–5,000 for a screenshot. |
+| tool_use | Gemini API feature returning structured JSON tool calls. Zero parse errors. |
+| facebook-wda | Python library wrapping WDA's REST API. Direct HTTP, no Appium. |
+| .spectra file | JSONL recording format for deterministic replay |
+| Prompt caching | Gemini API feature caching the system prompt across turns, ~80% input cost reduction |
+| perception_mode | Metadata field indicating whether the agent is using 'tree' (primary) or 'screenshot' (fallback) perception |
+| Cross-app memory | Key-value store persisting within a task session, enabling the agent to remember values (e.g. prices) across app switches |
+| Confirmation gate | Safety check that pauses the agent before irreversible actions (send, purchase, delete) and requires user approval |
+| User takeover / handoff | Agent pauses and gives manual control to the user for sensitive input like passwords or payment, then resumes |
+| Task router | Intent classifier that maps natural language commands to target apps and categories (rideshare, food, messaging) |
+| Action plan preview | High-level step plan generated by the agent before execution, presented to user for approval or editing |
+| Background execution | Agent runs in a background thread with live progress callbacks, freeing the main thread for user interaction |
