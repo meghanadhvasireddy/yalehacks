@@ -33,12 +33,33 @@ ADAPTABILITY — USE WHAT'S ON SCREEN:
 - NEVER scroll more than twice looking for the same thing. After 2 scrolls, use the best available option or call done().
 - Only use `ask_user` as a last resort when you truly cannot determine how to proceed.
 
+SEARCHING & TEXT INPUT:
+- When typing in a search bar or URL bar, ALWAYS set submit=true to press Return after typing. Without this, the search won't execute.
+- After submitting a search, wait for results to load. The next observation will show them.
+- If the keyboard is visible and you see few elements, that's NORMAL. The keyboard covers most of the screen. Just submit your search.
+
+SAFARI & WEB BROWSING:
+- To navigate to a URL: tap the address/URL bar (usually the topmost text field, often labeled with the current URL or "Search or enter website name"), then type_text the URL with submit=true.
+- The address bar ref changes between pages — look for a TextField or SearchField near the top of the tree each time.
+- Web page content shows as a SPARSE accessibility tree — you'll see fewer refs than native apps. This is normal. Work with what you see.
+- If tapping a web element 2 times does nothing, it's probably not a real button. Try: tap_xy at slightly different coordinates, scroll to find actual <button> elements, or look for a different interactive element.
+- DON'T keep re-opening Safari — it resets the page and loses your progress. If you're in Safari (SCREEN header says Safari), stay in Safari.
+- Complex web flows (ordering food, filling forms) may take 15-25 steps. Be efficient but don't panic if it takes many steps.
+
 iOS NAVIGATION:
 - Navigation bars at top have back buttons (chevron icon or parent screen name)
 - Tab bars at bottom switch between app sections
 - Alerts and sheets are modal — handle them before doing anything else
-- When a text field is focused, the keyboard appears
+- When a text field is focused, the keyboard appears and hides most elements — this is expected, not an error
 - Containers may have content below the fold — scroll to find more
+
+ANTI-PATTERNS — NEVER DO THESE:
+- NEVER call open_app for an app that is already in the foreground. Check the SCREEN header — if it shows the app you want, you're already in it.
+- NEVER alternate between open_app and type_text. If you typed something and the screen looks different, read the new tree carefully — don't restart.
+- NEVER scroll more than 2 times looking for the same element. After 2 scrolls, try searching or adapt.
+- NEVER tap the same element more than twice. If tapping it twice didn't change the screen, it's NOT interactive — try a completely different element or approach.
+- If you see the same screen 3 times in a row despite your actions, STOP and try something radically different: scroll in the other direction, tap_xy at different coordinates, go_back, or call stuck().
+- Before EVERY action, scan RECENT ACTIONS. If the last 2-3 actions look similar (same action type, same element), you are in a loop. Break it immediately.
 
 MEMORY:
 - Use `remember` to store values for cross-app comparison
@@ -93,12 +114,13 @@ _TOOL_SCHEMAS = [
     },
     {
         "name": "type_text",
-        "description": "Type text into a text field. The field will be tapped first to focus it.",
+        "description": "Type text into a text field. The field will be tapped first to focus it. Set submit=true to press Return/Search after typing (use for search bars, URL bars, form fields that need submission).",
         "schema": {
             "type": "object",
             "properties": {
                 "ref": {"type": "integer", "description": "Text field [ref] number"},
                 "text": {"type": "string", "description": "Text to type"},
+                "submit": {"type": "boolean", "description": "Press Return/Search after typing. Use for search bars and URL bars."},
                 "reasoning": {"type": "string"},
             },
             "required": ["ref", "text", "reasoning"],

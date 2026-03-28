@@ -22,7 +22,7 @@ class Executor:
         elif action == 'tap_xy':
             return self._tap_xy(params['x'], params['y'])
         elif action == 'type_text':
-            return self._type(params['ref'], params['text'], ref_map)
+            return self._type(params['ref'], params['text'], ref_map, submit=params.get('submit', False))
         elif action == 'scroll':
             return self._scroll(params['direction'])
         elif action == 'go_back':
@@ -60,10 +60,14 @@ class Executor:
         self.client.tap(x, y)
         return f'Tapped coordinates ({x},{y})'
 
-    def _type(self, ref: int, text: str, ref_map: dict) -> str:
+    def _type(self, ref: int, text: str, ref_map: dict, submit: bool = False) -> str:
         self._tap(ref, ref_map)
         time.sleep(0.3)
         self.client.send_keys(text)
+        if submit:
+            time.sleep(0.2)
+            self.client.send_keys('\n')
+            return f"Typed '{text}' into [{ref}] and submitted"
         return f"Typed '{text}' into [{ref}]"
 
     def _scroll(self, direction: str) -> str:

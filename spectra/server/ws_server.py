@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import threading
 import time
 
@@ -18,6 +19,32 @@ from core.router import TaskRouter
 from core.takeover import TakeoverManager
 
 app = FastAPI(title='Spectra WebSocket Server')
+
+_SPECTRA_BUNDLE = 'com.spectra.agent'
+
+
+def _bring_spectra_to_foreground() -> None:
+    """Launch Spectra on the simulator so the user sees the prompt."""
+    try:
+        subprocess.run(
+            ['xcrun', 'simctl', 'launch', 'booted', _SPECTRA_BUNDLE],
+            capture_output=True, timeout=5,
+        )
+        time.sleep(0.3)
+    except Exception:
+        pass
+
+
+def _bring_app_to_foreground(bundle_id: str) -> None:
+    """Bring a specific app back to the foreground on the simulator."""
+    try:
+        subprocess.run(
+            ['xcrun', 'simctl', 'launch', 'booted', bundle_id],
+            capture_output=True, timeout=5,
+        )
+        time.sleep(1)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -55,30 +82,22 @@ class WSConfirmationGate(ConfirmationGate):
             'app': '',
             'detail': action_input.get('reasoning', ''),
         })
-        # Timeout after 120s to prevent hanging forever
+
+        _bring_spectra_to_foreground()
+        print("[ws] Brought Spectra to foreground for confirmation")
+
         if not self._event.wait(timeout=120):
             print("[ws] Confirmation timed out — rejecting action")
             return False
 
         approved = self._result.get('approved', False)
 
-        # Remember this approval so we don't ask again for the same label
         if approved and label:
             self._approved_labels.add(label)
 
-        # After user responds, bring the target app back to foreground
-        if approved and self.current_app_bundle:
-            try:
-                import subprocess
-                subprocess.run(
-                    ['xcrun', 'simctl', 'launch', 'booted', self.current_app_bundle],
-                    capture_output=True, timeout=5,
-                )
-                import time
-                time.sleep(1)  # let the app come to foreground
-                print(f"[ws] Switched back to {self.current_app_bundle} after confirmation")
-            except Exception:
-                pass
+        if self.current_app_bundle:
+            _bring_app_to_foreground(self.current_app_bundle)
+            print(f"[ws] Switched back to {self.current_app_bundle} after confirmation")
 
         return approved
 
@@ -97,6 +116,8 @@ class WSTakeoverManager(TakeoverManager):
             'type': 'handoff_request',
             'reason': reason,
         })
+        _bring_spectra_to_foreground()
+        print("[ws] Brought Spectra to foreground for handoff")
 
     def wait_for_resume(self) -> None:
         self._event.clear()
@@ -137,6 +158,8 @@ class WSAskUser:
             'question': question,
             'options': options or [],
         })
+        # Don't switch to Spectra — the notification will alert the user.
+        # Only confirmation gate and handoff should force a foreground switch.
         if not self._event.wait(timeout=120):
             print("[ws] ask_user timed out — returning empty answer")
             return ''
@@ -231,7 +254,8 @@ def _run_task_in_thread(
             task_lower = refined.lower()
             multi_part = route.get('multi_app') or route.get('comparison')
             has_conjunctions = any(w in task_lower for w in [' and ', ' then ', ' after that', ' also '])
-            if multi_part or has_conjunctions:
+            is_web = any(w in task_lower for w in ['safari', 'browser', 'website', '.com', '.org', 'web'])
+            if multi_part or has_conjunctions or is_web:
                 max_steps = 25
             else:
                 max_steps = 15
