@@ -4,26 +4,29 @@
 
 ## What You're Building
 
-An iOS mobile agent that reads accessibility trees (not screenshots) to control apps. Python, facebook-wda, Gemini API.
+An iOS mobile agent that reads accessibility trees (not screenshots) to control apps. Python, facebook-wda, Claude API.
 
 ## Architecture
 
 ```
-User input → TaskRouter → PlanPreview → [Agent Loop] → Done
-                                              │
-                            ┌─────────────────┼─────────────────┐
-                            v                 v                 v
-                      TreeReader          Planner           Executor
-                      (observe)           (think)            (act)
-                            │                 │                 │
-                            v                 v                 v
-                      tree_parser.py    Gemini API        WDA commands
-                                        (12 tools)       (tap, type, scroll)
-                                              │
-                                    ┌─────────┼─────────┐
-                                    v         v         v
-                                 Memory    Gates    Takeover
+┌─────────────────────┐         WebSocket          ┌──────────────────┐
+│  Spectra iOS App     │ ◄──────────────────────►  │  Python Backend   │
+│  (SwiftUI)           │    ws://localhost:8765     │  (FastAPI + WS)   │
+│                      │                            │                   │
+│  • Mic / text input  │   Commands ──────►         │  • TaskRouter      │
+│  • Plan approval     │                            │  • PlanPreview     │
+│  • Confirmations     │   ◄────── Status updates   │  • Agent Loop      │
+│  • Notifications     │   ◄────── Confirm requests │  • Memory/Gates    │
+│  • Results display   │                            │  • TreeReader      │
+│                      │                            │  • Planner (Gemini)│
+│  (runs on simulator) │                            │  • Executor (WDA)  │
+└─────────────────────┘                            └──────────────────┘
 ```
+
+**Three terminals needed:**
+1. WDA: `xcodebuild ... test` (port 8100)
+2. WebSocket server: `uvicorn server.ws_server:app --host 0.0.0.0 --port 8765`
+3. iOS app: built and installed via Xcode
 
 ## Files to Build (in order)
 
@@ -31,7 +34,7 @@ User input → TaskRouter → PlanPreview → [Agent Loop] → Done
 |----------|------|-------------|
 | 1 | `core/tree_parser.py` | XML → compact `[ref] Type "label"` text + ref_map with coordinates |
 | 2 | `core/tree_reader.py` | Wraps WDA + tree_parser + screenshot fallback |
-| 3 | `core/planner.py` | Gemini API with 12 tools, system prompt, prompt caching |
+| 3 | `core/planner.py` | Claude API with 12 tools, system prompt, prompt caching |
 | 4 | `core/executor.py` | Tool calls → WDA HTTP commands |
 | 5 | `core/stuck_detector.py` | Detects loops (3x same screen, 3x same action) |
 | 6 | `core/memory.py` | Key-value store for cross-app data |
@@ -41,11 +44,14 @@ User input → TaskRouter → PlanPreview → [Agent Loop] → Done
 | 10 | `core/router.py` | "order food" → opens DoorDash; "get a ride" → opens Uber |
 | 11 | `core/background.py` | Run agent loop in background thread with callbacks |
 | 12 | `core/agent.py` | Main orchestrator — ties everything together |
-| 13 | `voice/listener.py` | speech_recognition microphone input |
-| 14 | `recorder/recorder.py` | Append actions to .spectra JSONL |
-| 15 | `recorder/replayer.py` | Replay .spectra file with element matching |
-| 16 | `recorder/matcher.py` | Exact → fuzzy → position element matching |
-| 17 | `ui/terminal.py` | Rich terminal dashboard |
+| 13 | `server/ws_server.py` | FastAPI WebSocket server bridging iOS app ↔ agent backend |
+| 14 | `ios/Spectra/` | SwiftUI app: HomeView, TaskRunningView, ConfirmationSheet, ResultView |
+| 15 | `ios/Spectra/Services/WebSocketService.swift` | WebSocket client connecting to ws://localhost:8765/ws |
+| 16 | `ios/Spectra/Services/SpeechService.swift` | iOS SFSpeechRecognizer for voice input |
+| 17 | `ios/Spectra/Services/NotificationService.swift` | UNUserNotificationCenter for background notifications |
+| 18 | `recorder/recorder.py` | Append actions to .spectra JSONL |
+| 19 | `recorder/replayer.py` | Replay .spectra file with element matching |
+| 20 | `recorder/matcher.py` | Exact → fuzzy → position element matching |
 
 ## Critical Data Contracts
 
@@ -94,8 +100,8 @@ action: dict = {
 
 1. WDA XML includes `x`, `y`, `width`, `height` on EVERY element — always present, always accurate
 2. `tree_parser.py` stores these in `ref_map` keyed by ref number
-3. Gemini only sees `[4] Cell "Wi-Fi"` — never sees coordinates
-4. Gemini returns `{tool: "tap", ref: 4}`
+3. Claude only sees `[4] Cell "Wi-Fi"` — never sees coordinates
+4. Claude returns `{tool: "tap", ref: 4}`
 5. Executor looks up ref 4 → taps center point: `(x + width/2, y + height/2)`
 
 **Edge cases:**
@@ -140,7 +146,7 @@ Full JSON schemas are in `Spectra_PRD_Complete.md` Section 5.3.
 
 ## System Prompt Key Sections
 
-The system prompt (in `planner.py`) must teach Gemini:
+The system prompt (in `planner.py`) must teach Claude:
 
 1. **How to read the tree** — refs regenerate every turn, never reuse old ones
 2. **iOS patterns** — nav bars, tab bars, alerts are modal, keyboard behavior, scrollable containers
@@ -208,6 +214,30 @@ client.home()                    # Home button
 client.screenshot()              # Returns PNG bytes
 ```
 
+## WebSocket Protocol (server ↔ iOS app)
+
+**iOS app → Python server:**
+```json
+{"type": "command", "task": "Turn on Dark Mode"}
+{"type": "command_voice", "audio_b64": "..."}
+{"type": "confirm", "approved": true}
+{"type": "plan_approve", "approved": true}
+{"type": "takeover_done"}
+{"type": "stop"}
+```
+
+**Python server → iOS app:**
+```json
+{"type": "status", "step": 3, "total": 15, "action": "tap", "detail": "Tapped 'Wi-Fi'", "app": "Settings"}
+{"type": "memory_update", "key": "uber_price", "value": "$18.50"}
+{"type": "plan_preview", "steps": ["Open Uber", "Find price", "..."], "task": "Compare rides"}
+{"type": "confirm_request", "action": "tap", "label": "Book ride", "app": "Lyft", "detail": "Lyft ride $15.00"}
+{"type": "handoff_request", "reason": "Password entry required"}
+{"type": "done", "success": true, "summary": "Booked Lyft for $15.00", "steps": 8, "duration": 12.3}
+{"type": "stuck", "reason": "Cannot find checkout button"}
+{"type": "error", "message": "WDA connection lost"}
+```
+
 ## Testing Checklist
 
 After building each module, verify:
@@ -220,3 +250,100 @@ After building each module, verify:
 - [ ] `memory.py`: Store and recall works, `format_for_prompt()` produces readable text
 - [ ] `gates.py`: Triggers on "Send" button, doesn't trigger on "Wi-Fi" cell
 - [ ] `agent.py`: "Turn on Dark Mode" completes in < 5 steps on Settings app
+- [ ] `ws_server.py`: Accepts WebSocket connection, receives command, sends status updates
+- [ ] iOS app: Connects to WebSocket, sends command, displays status updates and confirmations
+
+## iOS App Design Reference
+
+**Brand colors:**
+- Primary purple: `#534AB7` (mic button, accents, progress)
+- Purple tint: `#EEEDFE` (memory pills, highlights)
+- Success green: `#1D9E75` (completed steps, done)
+- Warning amber: `#BA7517` badge text, `#FAEEDA` badge bg
+- Danger red: `#E24B4A` (stop button, errors)
+
+**Screens:**
+1. **HomeView** — chat-style task history, large purple mic button (56pt circle), text input bar at bottom
+2. **TaskRunningView** — plan checklist (green check / amber current / gray upcoming), memory pills (purple tint), live action feed, stop button
+3. **ConfirmationSheet** — bottom sheet with action details, Cancel (outline) + Confirm (purple fill) buttons
+4. **ResultView** — green checkmark, summary, stats pills, "New task" button
+
+**Notifications (UNUserNotificationCenter):**
+- Progress: silent, "Step 3/8: Tapped 'Display & Brightness'"
+- Memory: silent, "Remembered: uber_price = $18.50"
+- Confirmation: with sound, "Approval needed: Book Lyft ride for $15.00?" — deep-links to app
+- Completion: with sound, green icon, "Done! Booked Lyft for $15.00"
+
+**SF Symbols used:** mic.fill, arrow.up, chevron.left, checkmark, exclamationmark.triangle, xmark, stop.fill
+- [ ] `ws_server.py`: Accepts WebSocket connection, receives command, streams status updates
+- [ ] iOS app: Connects to ws://localhost:8765/ws, sends command, receives status updates
+
+---
+
+## iOS App + WebSocket Architecture
+
+The frontend is a native SwiftUI app on the simulator. It talks to the Python backend over WebSocket.
+
+```
+┌─────────────────────┐         WebSocket          ┌──────────────────┐
+│  Spectra iOS App     │ ◄──────────────────────►  │  Python Backend   │
+│  (SwiftUI)           │    ws://localhost:8765     │  (FastAPI + WS)   │
+│                      │                            │                   │
+│  • Mic input         │   Commands ──────►         │  • TaskRouter      │
+│  • Chat UI           │                            │  • PlanPreview     │
+│  • Plan approval     │   ◄────── Status updates   │  • Agent Loop      │
+│  • Confirmation UI   │   ◄────── Confirmations    │  • Memory/Gates    │
+│  • Notifications     │                            │  • TreeReader      │
+│  • Results display   │                            │  • Planner (Gemini)│
+│                      │                            │  • Executor (WDA)  │
+└─────────────────────┘                            └──────────────────┘
+```
+
+### WebSocket Messages (FROM iOS app → Python)
+
+```json
+{"type": "command", "task": "Turn on Dark Mode"}
+{"type": "command_voice", "audio_b64": "..."}
+{"type": "confirm", "approved": true}
+{"type": "stop"}
+{"type": "plan_approve", "approved": true}
+{"type": "takeover_done"}
+```
+
+### WebSocket Messages (FROM Python → iOS app)
+
+```json
+{"type": "status", "step": 3, "total": 15, "action": "tap", "detail": "Tapped 'Wi-Fi'", "app": "Settings"}
+{"type": "memory_update", "key": "uber_price", "value": "$18.50"}
+{"type": "plan_preview", "steps": ["Open Uber", "Find price", ...]}
+{"type": "confirm_request", "action": "tap", "label": "Book ride", "detail": "Lyft for $15.00"}
+{"type": "handoff_request", "reason": "Password entry required"}
+{"type": "done", "success": true, "summary": "Booked Lyft for $15.00", "steps": 8, "duration": 12.3}
+{"type": "error", "message": "WDA connection lost"}
+```
+
+### iOS App Screens
+
+| Screen | File | Triggered By |
+|--------|------|-------------|
+| Home | HomeView.swift | App launch, "New task" button |
+| Task Running | TaskRunningView.swift | Command sent to backend |
+| Confirmation | ConfirmationSheet.swift | `confirm_request` or `handoff_request` from backend |
+| Result | ResultView.swift | `done` message from backend |
+
+### Notification Types
+
+| Type | Sound | Deep-links? | Purpose |
+|------|-------|------------|---------|
+| Progress | Silent | No | "Step 3/8: Tapped Display & Brightness" |
+| Memory | Silent | No | "Remembered: uber_price = $18.50" |
+| Confirmation | Default | Yes → Spectra app | "Approval needed: Book Lyft for $15.00?" |
+| Handoff | Default | Yes → Spectra app | "Your turn: enter password" |
+| Completion | Default | Yes → Spectra app | "Done! Booked Lyft for $15.00" |
+| Error | Default | Yes → Spectra app | "Stuck: cannot find checkout" |
+
+### Running the Full Stack
+
+Terminal 1: WDA
+Terminal 2: `uvicorn server.ws_server:app --host 0.0.0.0 --port 8765`
+Terminal 3: Open Xcode → Run Spectra app on simulator (Cmd+R)

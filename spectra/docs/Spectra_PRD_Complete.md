@@ -6,7 +6,7 @@
 **Version:** 1.0
 **Team:** 4 engineers
 **Format:** 36-hour hackathon + 8 hours pre-work
-**Stack:** Python 3.11+, facebook-wda, Gemini API, iOS Simulator
+**Stack:** Python 3.11+, facebook-wda, Claude API, iOS Simulator
 
 ---
 
@@ -18,7 +18,7 @@ Spectra is an AI agent that controls iOS apps by reading the accessibility tree 
 
 Every iOS app exposes a structured, semantic map of its UI through the accessibility tree. Buttons have names, text fields have labels, switches have states. This is the data VoiceOver uses to help blind users. Today's AI agents (Anthropic Computer Use, OpenAI CUA) ignore this data and instead screenshot the screen, send the image to a vision model at roughly 3,000–5,000 tokens per frame, and guess where to click by pixel coordinates. That approach is slow, expensive, and breaks when a button moves 20 pixels.
 
-Spectra reads the accessibility tree instead. It gets a structured list of every interactive element — name, type, position, state — in roughly 200–500 tokens. It sends this to Gemini, which decides what to tap, type, or scroll, and executes the action. Same result, 10x cheaper, 5x faster, and it does not break on UI changes because it targets elements by name, not coordinates. When the tree is unavailable or too sparse (fewer than 3 interactive elements), Spectra automatically falls back to screenshot-based perception using Gemini's vision capabilities, so it can still operate on canvas views, games, or apps with poor accessibility support.
+Spectra reads the accessibility tree instead. It gets a structured list of every interactive element — name, type, position, state — in roughly 200–500 tokens. It sends this to Claude, which decides what to tap, type, or scroll, and executes the action. Same result, 10x cheaper, 5x faster, and it does not break on UI changes because it targets elements by name, not coordinates. When the tree is unavailable or too sparse (fewer than 3 interactive elements), Spectra automatically falls back to screenshot-based perception using Claude's vision capabilities, so it can still operate on canvas views, games, or apps with poor accessibility support.
 
 ### 1.2 Three Demo Modes
 
@@ -64,7 +64,7 @@ Every iOS app already exposes a structured, semantic representation of its UI th
 Spectra operates in a continuous observe-think-act loop:
 
 - **Observe:** The Tree Reader pulls the accessibility tree XML from WebDriverAgent, filters roughly 2,000 raw elements down to roughly 30 interactive ones, and assigns stable reference numbers: [1], [2], [3]. Output is roughly 200–500 tokens of compact text. If the tree extraction fails or returns fewer than 3 interactive elements, the reader automatically captures a screenshot as fallback.
-- **Think:** The LLM Planner sends the compact tree, the user's task, and recent action history to Gemini via tool_use. Gemini returns a structured action like {tool: "tap", ref: 4}. In screenshot fallback mode, Gemini uses vision to return coordinate-based actions instead.
+- **Think:** The LLM Planner sends the compact tree, the user's task, and recent action history to Claude via tool_use. Claude returns a structured action like {tool: "tap", ref: 4}. In screenshot fallback mode, Claude uses vision to return coordinate-based actions instead.
 - **Act:** The Action Executor translates the tool call into a WDA REST command — tap by coordinates from the ref_map, type text, scroll, or handle alerts. It then waits 800ms for the UI to settle.
 - **Loop:** Re-snap the tree and repeat until the task is complete or the agent gets stuck. Maximum 15 steps per task.
 
@@ -73,7 +73,7 @@ Spectra operates in a continuous observe-think-act loop:
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | iOS automation layer | WDA + facebook-wda (no Appium) | Direct HTTP to WDA, no middleware overhead, Python-native |
-| LLM | Gemini Flash via tool_use | Structured JSON output with zero parse errors, fast enough for real-time |
+| LLM | Claude Sonnet via tool_use | Structured JSON output with zero parse errors, fast enough for real-time |
 | Perception | Accessibility tree (primary), screenshot fallback | 10x fewer tokens via tree; screenshot fallback when tree extraction fails or returns < 3 interactive elements |
 | Simulator vs. device | Simulator only | No code signing, no provisioning profiles, zero setup friction |
 | Language | Python 3.11+ | facebook-wda is Python-only, fastest prototyping speed |
@@ -120,13 +120,13 @@ User command (text or voice)
 │                   │  Output: ~200-500 tokens of compact text
 │                   │
 │   FALLBACK:       │  If WDA fails or tree has < 3 elements:
-│   Screenshot      │  Takes screenshot via WDA, sends to Gemini
+│   Screenshot      │  Takes screenshot via WDA, sends to Claude
 │                   │  Vision model identifies elements + coords
 └────────┬─────────┘
          │
          v
 ┌──────────────────┐
-│   LLM Planner    │  Gemini API with tool_use (12 tools)
+│   LLM Planner    │  Claude API with tool_use (12 tools)
 │                   │  Receives: tree + task + history + memory
 │                   │  Returns: structured action
 └────────┬─────────┘
@@ -183,7 +183,7 @@ This section defines each module's purpose, public API, data contracts, and inte
 |--------|------|-----------|-----------|
 | Tree Parser | core/tree_parser.py | (none — pure function) | Tree Reader |
 | Tree Reader | core/tree_reader.py | Tree Parser, facebook-wda | Agent Loop |
-| LLM Planner | core/planner.py | google-genai SDK | Agent Loop |
+| LLM Planner | core/planner.py | anthropic SDK | Agent Loop |
 | Action Executor | core/executor.py | facebook-wda | Agent Loop |
 | Stuck Detector | core/stuck_detector.py | (none — pure logic) | Agent Loop |
 | Cross-App Memory | core/memory.py | (none — dict wrapper) | Agent Loop, LLM Planner (via prompt) |
@@ -357,7 +357,7 @@ The fallback triggers in two cases:
 - **WDA failure:** If `c.source()` throws a connection error or timeout, the reader catches the exception and falls back to `c.screenshot()` instead. The screenshot is captured as a base64-encoded PNG.
 - **Sparse tree:** If `parse_tree()` returns a `ref_map` with fewer than 3 interactive elements, the tree is considered too sparse to be useful (likely a canvas view, game, or broken accessibility). The reader captures a screenshot alongside the sparse tree.
 
-When fallback is triggered, the metadata includes `perception_mode: "screenshot"` and `screenshot_b64` with the base64 PNG data. The Planner module uses this to switch from ref-based actions to coordinate-based actions via Gemini's vision capabilities.
+When fallback is triggered, the metadata includes `perception_mode: "screenshot"` and `screenshot_b64` with the base64 PNG data. The Planner module uses this to switch from ref-based actions to coordinate-based actions via Claude's vision capabilities.
 
 #### Fallback Pseudocode
 
@@ -412,14 +412,14 @@ def _take_screenshot(self) -> str:
 
 #### Purpose
 
-Send the compact tree, user goal, and action history to Gemini and get back a structured action via native tool_use. No text parsing is needed — Gemini returns schema-validated JSON.
+Send the compact tree, user goal, and action history to Claude and get back a structured action via native tool_use. No text parsing is needed — Claude returns schema-validated JSON.
 
 #### Public API
 
 ```python
 class Planner:
-    def __init__(self, model: str = 'gemini-3-flash-preview'):
-        """Initialize Gemini client with prompt caching."""
+    def __init__(self, model: str = 'claude-sonnet-4-20250514'):
+        """Initialize Claude client with prompt caching."""
 
     def next_action(
         self,
@@ -447,14 +447,14 @@ class Planner:
     ) -> dict:
         """
         Screenshot fallback mode. Same return format.
-        Sends screenshot as image to Gemini vision.
+        Sends screenshot as image to Claude vision.
         Uses tap_xy tool instead of ref-based tap.
         """
 ```
 
 #### Tool Definitions
 
-The planner exposes twelve tools to Gemini. Each call must use `tool_choice={"type": "any"}` to force action selection and prevent chatty non-action responses.
+The planner exposes twelve tools to Claude. Each call must use `tool_choice={"type": "any"}` to force action selection and prevent chatty non-action responses.
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|
@@ -673,9 +673,9 @@ RULES:
 
 Each turn, the planner constructs a user message. The format adapts based on `perception_mode`:
 
-**Tree mode (default):** The planner sends the compact text tree and ref numbers. Gemini returns ref-based actions (tap ref 4).
+**Tree mode (default):** The planner sends the compact text tree and ref numbers. Claude returns ref-based actions (tap ref 4).
 
-**Screenshot mode (fallback):** The planner sends the screenshot as a base64 image alongside any sparse tree data available. Gemini uses vision to identify elements and returns coordinate-based actions (tap at x=195, y=340). The planner also adds the `tap_xy` tool in this mode.
+**Screenshot mode (fallback):** The planner sends the screenshot as a base64 image alongside any sparse tree data available. Claude uses vision to identify elements and returns coordinate-based actions (tap at x=195, y=340). The planner also adds the `tap_xy` tool in this mode.
 
 ```
 TASK: {user's natural language instruction}
@@ -713,7 +713,7 @@ def build_message(
     memory: str | None = None,
     plan: list[str] | None = None
 ) -> str:
-    """Construct the per-turn user message for Gemini."""
+    """Construct the per-turn user message for Claude."""
     parts = [f"TASK: {task}"]
     
     if plan:
@@ -742,15 +742,15 @@ def build_message(
     return "\n\n".join(parts)
 ```
 
-#### Gemini API Call Pattern
+#### Claude API Call Pattern
 
 ```python
-from google import genai
+from anthropic import Anthropic
 
-client = genai.Client()
+client = Anthropic()
 
 response = client.messages.create(
-    model="gemini-3-flash-preview",
+    model="claude-sonnet-4-20250514",
     system=[{
         "type": "text",
         "text": SYSTEM_PROMPT,
@@ -1247,7 +1247,7 @@ class PlanPreview:
     
     def generate_plan(self, task: str) -> list[str]:
         """
-        Ask Gemini to generate a high-level step plan without executing.
+        Ask Claude to generate a high-level step plan without executing.
         Args:
             task: Natural language instruction
         Returns:
@@ -1425,7 +1425,7 @@ if action['name'] == 'handoff':
 
 #### When the Agent Should Hand Off
 
-The system prompt instructs Gemini to use `handoff` when it encounters:
+The system prompt instructs Claude to use `handoff` when it encounters:
 - Password or login fields (SecureTextField elements)
 - Payment forms or credit card entry
 - Fields asking for SSN, ID numbers, or other PII
@@ -1547,7 +1547,7 @@ class TaskRouter:
 
 #### Intent Classification
 
-The router uses a lightweight Gemini call (or keyword matching for speed) to classify the task:
+The router uses a lightweight Claude call (or keyword matching for speed) to classify the task:
 
 ```python
 ROUTING_PROMPT = """Classify this task into a category and identify the target app(s).
@@ -1598,19 +1598,962 @@ def open_app(self, bundle_id: str) -> str:
 
 ---
 
+### 5.15 WebSocket Server (server/ws_server.py)
+
+#### Purpose
+
+Bridge between the SwiftUI iOS app and the Python agent backend. Runs on the Mac, accepts WebSocket connections from the Spectra app on the simulator, receives commands, runs the agent loop, and pushes real-time status updates, confirmation requests, and results back to the app.
+
+#### Public API
+
+```python
+# FastAPI + WebSocket server
+
+from fastapi import FastAPI, WebSocket
+
+app = FastAPI()
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    """
+    Bidirectional WebSocket connection with the iOS app.
+    
+    Messages FROM iOS app (JSON):
+        {"type": "command", "task": "Turn on Dark Mode"}
+        {"type": "command_voice", "audio_b64": "..."}  # base64 audio
+        {"type": "confirm", "approved": true}
+        {"type": "stop"}
+        {"type": "plan_approve", "approved": true, "modified_steps": [...]}
+        {"type": "takeover_done"}
+    
+    Messages TO iOS app (JSON):
+        {"type": "status", "step": 3, "total": 15, "action": "tap", "detail": "Tapped 'Wi-Fi'", "app": "Settings"}
+        {"type": "memory_update", "key": "uber_price", "value": "$18.50"}
+        {"type": "plan_preview", "steps": ["Open Uber", "Find price", ...], "task": "Compare rides"}
+        {"type": "confirm_request", "action": "tap", "label": "Book ride", "app": "Lyft", "detail": "Lyft ride for $15.00"}
+        {"type": "handoff_request", "reason": "Password entry required"}
+        {"type": "done", "success": true, "summary": "Booked Lyft for $15.00", "steps": 8, "duration": 12.3}
+        {"type": "stuck", "reason": "Cannot find the checkout button"}
+        {"type": "error", "message": "WDA connection lost"}
+    """
+```
+
+#### Server Startup
+
+```bash
+# Run on Mac (not on simulator)
+pip install fastapi uvicorn websockets
+uvicorn server.ws_server:app --host 0.0.0.0 --port 8765
+```
+
+The iOS simulator can reach the Mac's localhost. The Spectra iOS app connects to `ws://localhost:8765/ws`.
+
+#### Integration with Agent Loop
+
+The WebSocket server wraps the existing `BackgroundRunner`. When a command arrives:
+
+1. `TaskRouter.route()` classifies the task
+2. If complex, `PlanPreview.generate_plan()` generates a plan → sends `plan_preview` to app → waits for `plan_approve`
+3. `BackgroundRunner.start()` launches the agent loop with a callback
+4. The callback sends `status` messages to the app after each step
+5. If `ConfirmationGate.check()` triggers → sends `confirm_request` → waits for `confirm` response
+6. If `handoff` tool is called → sends `handoff_request` → waits for `takeover_done`
+7. `AgentMemory.store()` events → sends `memory_update`
+8. On completion → sends `done` with summary
+
+---
+
+### 5.16 Spectra iOS App (ios/Spectra/)
+
+#### Purpose
+
+Native SwiftUI app running on the iOS simulator. Provides voice/text input, displays task status via notifications, shows plan previews, handles confirmation gates, and displays results. Communicates with the Python backend over WebSocket.
+
+#### Architecture
+
+```
+ios/Spectra/
+├── Spectra.xcodeproj
+├── Spectra/
+│   ├── SpectraApp.swift           # App entry point
+│   ├── ContentView.swift          # Root view with tab/navigation
+│   ├── Views/
+│   │   ├── HomeView.swift         # Chat-style interface with mic button + task history
+│   │   ├── TaskRunningView.swift  # Plan checklist, memory display, live action feed
+│   │   ├── ConfirmationSheet.swift # Bottom sheet for confirmation gates
+│   │   └── ResultView.swift       # Task completion summary
+│   ├── Services/
+│   │   ├── WebSocketService.swift # WebSocket client connecting to ws://localhost:8765/ws
+│   │   ├── SpeechService.swift    # iOS Speech framework for voice input
+│   │   └── NotificationService.swift # UNUserNotificationCenter for background notifications
+│   ├── Models/
+│   │   ├── TaskStatus.swift       # Status update model
+│   │   ├── ConfirmationRequest.swift # Confirmation gate model
+│   │   ├── PlanStep.swift         # Plan preview step model
+│   │   └── MemoryItem.swift       # Cross-app memory key-value model
+│   └── Assets.xcassets            # App icon, colors
+```
+
+#### Screen Definitions
+
+**Screen 1 — Home (HomeView.swift)**
+- Chat-style scrollable list of completed tasks (compact cards with status, steps, timing)
+- Large purple mic button (centered) — taps to start iOS Speech recognition
+- Text input bar at bottom with send button
+- On command: sends `{"type": "command", "task": "..."}` via WebSocket
+- On voice: uses `SFSpeechRecognizer` to transcribe, then sends command
+
+**Screen 2 — Task Running (TaskRunningView.swift)**
+- Header: task name + "Running" / "Waiting" badge
+- Plan checklist: numbered steps with checkmark (done), spinner (current), empty (upcoming)
+- Memory section: purple pills showing stored key-value pairs
+- Live action feed: scrolling list of completed steps with timestamps
+- "Stop task" button at bottom (sends `{"type": "stop"}`)
+- Navigated to automatically when task starts
+
+**Screen 3 — Confirmation Sheet (ConfirmationSheet.swift)**
+- Bottom sheet (`.sheet` modifier) that slides up when `confirm_request` arrives
+- Shows: app name, action description, details (price, comparison data)
+- Cancel and Confirm buttons
+- Sends `{"type": "confirm", "approved": true/false}` via WebSocket
+- Also triggered by `handoff_request` — shows "Your turn: {reason}" with a "Done" button
+
+**Screen 4 — Result (ResultView.swift)**
+- Task summary: what was accomplished
+- Stats: steps taken, duration, apps used
+- Memory values used (if any)
+- "New task" button to return to Home
+
+#### Notifications (NotificationService.swift)
+
+Uses `UNUserNotificationCenter` to post local notifications while the Spectra app is in the background (because WDA is controlling other apps on the simulator):
+
+```swift
+func postProgress(step: Int, total: Int, detail: String) {
+    let content = UNMutableNotificationContent()
+    content.title = "Spectra"
+    content.body = "Step \(step)/\(total): \(detail)"
+    content.sound = nil  // Silent
+    // Post immediately
+    let request = UNNotificationRequest(identifier: "step-\(step)", content: content, trigger: nil)
+    UNUserNotificationCenter.current().add(request)
+}
+
+func postConfirmation(action: String, detail: String) {
+    let content = UNMutableNotificationContent()
+    content.title = "Spectra"
+    content.body = "Approval needed: \(action)"
+    content.subtitle = detail
+    content.sound = .default
+    content.categoryIdentifier = "CONFIRMATION"
+    // Deep-link back to Spectra app
+    let request = UNNotificationRequest(identifier: "confirm", content: content, trigger: nil)
+    UNUserNotificationCenter.current().add(request)
+}
+
+func postCompletion(summary: String, steps: Int, duration: Double) {
+    let content = UNMutableNotificationContent()
+    content.title = "Spectra"
+    content.body = "Done! \(summary)"
+    content.subtitle = "\(steps) steps · \(String(format: "%.1f", duration))s"
+    content.sound = .default
+    let request = UNNotificationRequest(identifier: "done", content: content, trigger: nil)
+    UNUserNotificationCenter.current().add(request)
+}
+```
+
+#### Notification Types
+
+| Type | When | Icon Color | Sound | Deep-links back? |
+|------|------|-----------|-------|-------------------|
+| Progress | Each agent step | Purple | Silent | No |
+| Memory stored | Agent calls `remember` | Purple | Silent | No |
+| Confirmation needed | Confirmation gate triggers | Purple (bold border) | Default | Yes |
+| Handoff | Agent calls `handoff` | Purple (bold border) | Default | Yes |
+| Completion | Task finishes | Green | Default | Yes |
+| Error/Stuck | Agent stuck or WDA fails | Red | Default | Yes |
+
+#### WebSocket Message Flow
+
+```
+User taps mic → SpeechService transcribes → WebSocketService sends command
+    ↓
+Python server receives → runs TaskRouter → sends plan_preview
+    ↓
+App shows TaskRunningView with plan → user taps approve → sends plan_approve
+    ↓
+Python runs agent loop → sends status updates → app updates live feed + posts notifications
+    ↓
+Agent hits "Book ride" button → ConfirmationGate triggers → Python sends confirm_request
+    ↓
+App posts notification → user taps notification → app shows ConfirmationSheet → user taps Confirm
+    ↓
+Python continues → agent completes → sends done → app shows ResultView + posts completion notification
+```
+
+#### Build and Deploy to Simulator
+
+```bash
+cd ios/Spectra
+open Spectra.xcodeproj
+# In Xcode: select iPhone 17 Pro simulator, hit Cmd+R to build and run
+```
+
+Or via command line:
+```bash
+xcodebuild -project ios/Spectra/Spectra.xcodeproj \
+  -scheme Spectra \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+  build
+xcrun simctl install booted ios/Spectra/build/Debug-iphonesimulator/Spectra.app
+xcrun simctl launch booted com.spectra.agent
+```
+
+#### Design System
+
+**Colors:**
+- Primary brand: `#534AB7` (purple) — mic button, progress bars, plan step indicators, active states
+- Success: `#1D9E75` (green) — completed steps, done notifications
+- Warning: `#BA7517` (amber) — "Running" / "Waiting" badges
+- Danger: `#E24B4A` (red) — stop button, error states, stuck notifications
+- Memory pills background: `#EEEDFE` (light purple), text: `#3C3489`
+- Card background: `systemBackground`
+- Secondary text: `.secondary`
+- Borders: `Color(.systemGray5)`
+
+**Typography:**
+- Screen titles: `.title2` weight `.semibold`
+- Section headers: `.caption` weight `.semibold` color `.secondary`
+- Body text: `.subheadline`
+- Notification text: `.footnote`
+- Stats/numbers: `.title3` weight `.semibold`
+- Badges: `.caption2` weight `.semibold`
+
+**Corner radius:** 16pt for cards, 24pt for bottom sheets, full round for mic button and badges
+
+**Spacing:** 12pt between list items, 16pt section padding, 20pt screen padding
+
+#### Screen 1: HomeView.swift — Detailed Layout
+
+```
+┌─────────────────────────────────┐
+│ "Spectra"              .title2  │
+│ "your iOS agent"     .caption   │
+│                                 │
+│ ┌─────────────────────────────┐ │
+│ │ ✓ Completed                 │ │
+│ │ Turned on Dark Mode         │ │
+│ │ 3 steps · 4.2s · Settings   │ │
+│ └─────────────────────────────┘ │
+│ ┌─────────────────────────────┐ │
+│ │ ✓ Completed                 │ │
+│ │ Sent "running late" to Mom  │ │
+│ │ 6 steps · 8.1s · Messages   │ │
+│ └─────────────────────────────┘ │
+│                                 │
+│    "What can I help you with?"  │
+│                                 │
+│          ┌──────────┐           │
+│          │  🎤 MIC  │  52pt     │
+│          │  purple  │  circle   │
+│          └──────────┘           │
+│                                 │
+│ ┌─────────────────────┐ ┌────┐ │
+│ │ Type a task...      │ │ ➤  │ │
+│ └─────────────────────┘ └────┘ │
+└─────────────────────────────────┘
+```
+
+**SwiftUI structure:**
+
+```swift
+struct HomeView: View {
+    @StateObject var vm: HomeViewModel
+    @State private var taskText = ""
+    @State private var isListening = false
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            VStack(spacing: 4) {
+                Text("Spectra").font(.title2).fontWeight(.semibold)
+                Text("your iOS agent").font(.caption).foregroundStyle(.secondary)
+            }.padding(.top, 20)
+            
+            // Task history (scrollable)
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    ForEach(vm.completedTasks) { task in
+                        TaskCard(task: task)
+                    }
+                }.padding(.horizontal, 20)
+            }
+            
+            Spacer()
+            
+            // Prompt
+            Text("What can I help you with?")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .padding(.bottom, 16)
+            
+            // Mic button
+            Button(action: { vm.toggleListening() }) {
+                Circle()
+                    .fill(Color(hex: "534AB7"))
+                    .frame(width: 56, height: 56)
+                    .overlay(
+                        Image(systemName: isListening ? "waveform" : "mic.fill")
+                            .foregroundColor(.white).font(.title3)
+                    )
+            }.padding(.bottom, 12)
+            
+            // Text input
+            HStack(spacing: 8) {
+                TextField("Type a task...", text: $taskText)
+                    .textFieldStyle(.roundedBorder)
+                Button(action: { vm.sendCommand(taskText); taskText = "" }) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                        .foregroundColor(Color(hex: "534AB7"))
+                }
+            }.padding(.horizontal, 20).padding(.bottom, 16)
+        }
+    }
+}
+```
+
+**TaskCard component:**
+
+```swift
+struct TaskCard: View {
+    let task: CompletedTask
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundColor(Color(hex: "1D9E75")).font(.caption)
+                Text("Completed").font(.caption).fontWeight(.semibold)
+                    .foregroundColor(Color(hex: "1D9E75"))
+            }
+            Text(task.summary).font(.subheadline)
+            Text("\(task.steps) steps · \(task.duration) · \(task.app)")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground))
+        .cornerRadius(12)
+    }
+}
+```
+
+#### Screen 2: TaskRunningView.swift — Detailed Layout
+
+```
+┌─────────────────────────────────┐
+│ ← Compare ride prices  Running  │
+│                         (amber) │
+│─────────────────────────────────│
+│ PLAN                            │
+│ ✓ Open Uber, find airport price │
+│ ✓ Store Uber price              │
+│ ● Open Lyft, find airport price │ (● = current, amber)
+│ ○ Compare and book cheaper      │ (○ = upcoming, gray)
+│─────────────────────────────────│
+│ MEMORY                          │
+│ ┌──────────┐ ┌──────────┐      │
+│ │uber_price│ │ uber_eta │      │ (light purple pills)
+│ │ $18.50   │ │  8 min   │      │
+│ └──────────┘ └──────────┘      │
+│─────────────────────────────────│
+│ LIVE ACTIONS                    │
+│ step 5  Tapped "Airport" Lyft  │
+│ step 4  Opened Lyft            │
+│ step 3  Stored uber_price      │
+│ step 2  Found price on Uber    │
+│─────────────────────────────────│
+│      ┌──────────────────┐      │
+│      │    Stop task      │      │ (red outline)
+│      └──────────────────┘      │
+└─────────────────────────────────┘
+```
+
+**SwiftUI structure:**
+
+```swift
+struct TaskRunningView: View {
+    @StateObject var vm: TaskRunningViewModel
+    
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // Plan section
+                SectionHeader(title: "Plan")
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(vm.planSteps.enumerated()), id: \.offset) { i, step in
+                        PlanStepRow(index: i, step: step, status: vm.stepStatus(i))
+                    }
+                }
+                
+                Divider()
+                
+                // Memory section
+                if !vm.memory.isEmpty {
+                    SectionHeader(title: "Memory")
+                    FlowLayout(spacing: 8) {
+                        ForEach(vm.memory, id: \.key) { item in
+                            MemoryPill(key: item.key, value: item.value)
+                        }
+                    }
+                    Divider()
+                }
+                
+                // Live actions
+                SectionHeader(title: "Live actions")
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(vm.actions.reversed()) { action in
+                        HStack(spacing: 8) {
+                            Text("step \(action.step)")
+                                .font(.caption2).foregroundColor(Color(hex: "1D9E75"))
+                                .frame(width: 44, alignment: .leading)
+                            Text(action.detail).font(.caption).lineLimit(1)
+                        }
+                    }
+                }
+            }.padding(20)
+        }
+        .navigationTitle(vm.taskName)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                StatusBadge(status: vm.status) // "Running" or "Waiting"
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            Button("Stop task") { vm.stopTask() }
+                .foregroundColor(Color(hex: "E24B4A"))
+                .padding(.vertical, 10).padding(.horizontal, 32)
+                .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color(hex: "E24B4A"), lineWidth: 1))
+                .padding(.bottom, 16)
+        }
+        .sheet(isPresented: $vm.showConfirmation) {
+            ConfirmationSheet(request: vm.confirmationRequest, onConfirm: vm.confirm, onCancel: vm.cancel)
+        }
+    }
+}
+```
+
+**MemoryPill component:**
+
+```swift
+struct MemoryPill: View {
+    let key: String
+    let value: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(key).font(.caption2).foregroundColor(Color(hex: "3C3489"))
+            Text(value).font(.subheadline).fontWeight(.semibold).foregroundColor(Color(hex: "26215C"))
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Color(hex: "EEEDFE"))
+        .cornerRadius(8)
+    }
+}
+```
+
+**PlanStepRow component:**
+
+```swift
+struct PlanStepRow: View {
+    let index: Int
+    let step: String
+    let status: StepStatus // .done, .current, .upcoming
+    
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(status == .done ? Color(hex: "1D9E75") :
+                      status == .current ? Color(hex: "BA7517") : Color(.systemGray4))
+                .frame(width: 18, height: 18)
+                .overlay(
+                    Group {
+                        if status == .done {
+                            Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundColor(.white)
+                        } else {
+                            Text("\(index + 1)").font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(status == .current ? .white : .gray)
+                        }
+                    }
+                )
+            Text(step).font(.caption)
+                .fontWeight(status == .current ? .semibold : .regular)
+                .foregroundStyle(status == .upcoming ? .secondary : .primary)
+        }
+    }
+}
+```
+
+#### Screen 3: ConfirmationSheet.swift — Detailed Layout
+
+```
+┌─────────────────────────────────┐
+│          ─── (drag handle)      │
+│                                 │
+│  ⚠️  Confirm booking           │
+│      Spectra wants to book ride │
+│                                 │
+│  ┌─────────────────────────────┐│
+│  │ App          Lyft           ││
+│  │ Action       Tap "Book"    ││
+│  │ Price        $15.00 ✓      ││
+│  │ vs. Uber     $18.50        ││
+│  └─────────────────────────────┘│
+│                                 │
+│  ┌────────────┐ ┌─────────────┐│
+│  │   Cancel    │ │   Confirm   ││ (Confirm = purple fill)
+│  └────────────┘ └─────────────┘│
+└─────────────────────────────────┘
+```
+
+**SwiftUI structure:**
+
+```swift
+struct ConfirmationSheet: View {
+    let request: ConfirmationRequest
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+    
+    var body: some View {
+        VStack(spacing: 16) {
+            // Drag handle
+            RoundedRectangle(cornerRadius: 2)
+                .fill(Color(.systemGray3))
+                .frame(width: 36, height: 4)
+                .padding(.top, 8)
+            
+            // Header
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(Color(hex: "FAEEDA"))
+                    .frame(width: 36, height: 36)
+                    .overlay(Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(Color(hex: "BA7517")).font(.body))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Confirm booking").font(.headline)
+                    Text("Spectra wants to book a ride").font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }.padding(.horizontal, 20)
+            
+            // Details card
+            VStack(spacing: 8) {
+                DetailRow(label: "App", value: request.app)
+                DetailRow(label: "Action", value: "Tap \"\(request.label)\"")
+                DetailRow(label: "Price", value: request.price ?? "", highlight: true)
+                if let comparison = request.comparison {
+                    DetailRow(label: "vs. \(comparison.app)", value: comparison.price)
+                }
+            }
+            .padding(14)
+            .background(Color(.secondarySystemBackground))
+            .cornerRadius(12)
+            .padding(.horizontal, 20)
+            
+            // Buttons
+            HStack(spacing: 12) {
+                Button("Cancel") { onCancel() }
+                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(.systemGray3)))
+                
+                Button("Confirm") { onConfirm() }
+                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                    .background(Color(hex: "534AB7")).foregroundColor(.white)
+                    .cornerRadius(12)
+            }.padding(.horizontal, 20)
+            
+            Spacer()
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.hidden)
+    }
+}
+```
+
+#### Screen 4: ResultView.swift — Detailed Layout
+
+```
+┌─────────────────────────────────┐
+│                                 │
+│          ✓ (big green)          │
+│       "Task complete"           │
+│                                 │
+│  Booked Lyft to airport for     │
+│  $15.00 (saved $3.50 vs Uber)  │
+│                                 │
+│  ┌──────────┐ ┌──────────┐     │
+│  │ 8 steps  │ │  12.3s   │     │ (stat cards)
+│  └──────────┘ └──────────┘     │
+│  ┌──────────┐ ┌──────────┐     │
+│  │ 2 apps   │ │ 2 values │     │
+│  └──────────┘ └──────────┘     │
+│                                 │
+│  MEMORY USED                    │
+│  uber_price: $18.50             │
+│  lyft_price: $15.00             │
+│                                 │
+│      ┌──────────────────┐      │
+│      │    New task       │      │ (purple fill)
+│      └──────────────────┘      │
+└─────────────────────────────────┘
+```
+
+#### WebSocketService.swift — Implementation Pattern
+
+```swift
+class WebSocketService: ObservableObject {
+    @Published var isConnected = false
+    @Published var latestStatus: TaskStatus?
+    @Published var confirmationRequest: ConfirmationRequest?
+    @Published var planPreview: PlanPreview?
+    @Published var memoryItems: [MemoryItem] = []
+    @Published var taskResult: TaskResult?
+    
+    private var webSocketTask: URLSessionWebSocketTask?
+    
+    func connect() {
+        let url = URL(string: "ws://localhost:8765/ws")!
+        webSocketTask = URLSession.shared.webSocketTask(with: url)
+        webSocketTask?.resume()
+        isConnected = true
+        listenForMessages()
+    }
+    
+    func send(_ message: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: message),
+              let string = String(data: data, encoding: .utf8) else { return }
+        webSocketTask?.send(.string(string)) { _ in }
+    }
+    
+    func sendCommand(_ task: String) {
+        send(["type": "command", "task": task])
+    }
+    
+    func sendConfirmation(_ approved: Bool) {
+        send(["type": "confirm", "approved": approved])
+    }
+    
+    func sendPlanApproval(_ approved: Bool) {
+        send(["type": "plan_approve", "approved": approved])
+    }
+    
+    func sendStop() {
+        send(["type": "stop"])
+    }
+    
+    private func listenForMessages() {
+        webSocketTask?.receive { [weak self] result in
+            switch result {
+            case .success(let message):
+                if case .string(let text) = message,
+                   let data = text.data(using: .utf8),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let type = json["type"] as? String {
+                    DispatchQueue.main.async {
+                        self?.handleMessage(type: type, json: json)
+                    }
+                }
+                self?.listenForMessages() // Continue listening
+            case .failure:
+                DispatchQueue.main.async { self?.isConnected = false }
+            }
+        }
+    }
+    
+    private func handleMessage(type: String, json: [String: Any]) {
+        switch type {
+        case "status":
+            latestStatus = TaskStatus(
+                step: json["step"] as? Int ?? 0,
+                total: json["total"] as? Int ?? 0,
+                action: json["action"] as? String ?? "",
+                detail: json["detail"] as? String ?? "",
+                app: json["app"] as? String ?? ""
+            )
+            NotificationService.shared.postProgress(
+                step: latestStatus!.step, total: latestStatus!.total, detail: latestStatus!.detail
+            )
+        case "memory_update":
+            let item = MemoryItem(key: json["key"] as? String ?? "", value: json["value"] as? String ?? "")
+            memoryItems.removeAll { $0.key == item.key }
+            memoryItems.append(item)
+        case "plan_preview":
+            planPreview = PlanPreview(
+                steps: json["steps"] as? [String] ?? [],
+                task: json["task"] as? String ?? ""
+            )
+        case "confirm_request":
+            confirmationRequest = ConfirmationRequest(
+                action: json["action"] as? String ?? "",
+                label: json["label"] as? String ?? "",
+                app: json["app"] as? String ?? "",
+                detail: json["detail"] as? String ?? ""
+            )
+            NotificationService.shared.postConfirmation(
+                action: confirmationRequest!.label, detail: confirmationRequest!.detail
+            )
+        case "handoff_request":
+            confirmationRequest = ConfirmationRequest(
+                action: "handoff", label: "Your turn",
+                app: "", detail: json["reason"] as? String ?? ""
+            )
+            NotificationService.shared.postConfirmation(
+                action: "Your turn", detail: json["reason"] as? String ?? ""
+            )
+        case "done":
+            taskResult = TaskResult(
+                success: json["success"] as? Bool ?? false,
+                summary: json["summary"] as? String ?? "",
+                steps: json["steps"] as? Int ?? 0,
+                duration: json["duration"] as? Double ?? 0
+            )
+            NotificationService.shared.postCompletion(
+                summary: taskResult!.summary, steps: taskResult!.steps, duration: taskResult!.duration
+            )
+        case "stuck":
+            taskResult = TaskResult(success: false, summary: json["reason"] as? String ?? "", steps: 0, duration: 0)
+        default: break
+        }
+    }
+}
+```
+
+#### App Entry Point
+
+```swift
+@main
+struct SpectraApp: App {
+    @StateObject private var ws = WebSocketService()
+    
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environmentObject(ws)
+                .onAppear { ws.connect() }
+        }
+    }
+}
+
+struct ContentView: View {
+    @EnvironmentObject var ws: WebSocketService
+    
+    var body: some View {
+        NavigationStack {
+            if let result = ws.taskResult {
+                ResultView(result: result, onNewTask: { ws.taskResult = nil })
+            } else if ws.latestStatus != nil {
+                TaskRunningView(vm: TaskRunningViewModel(ws: ws))
+            } else {
+                HomeView(vm: HomeViewModel(ws: ws))
+            }
+        }
+    }
+}
+```
+
+#### Design System
+
+**Brand colors:**
+- Primary: `#534AB7` (purple — mic button, accent, progress bars)
+- Primary light: `#EEEDFE` (purple tint — memory pills, highlights)
+- Success: `#1D9E75` (green — completed steps, done states)
+- Warning: `#BA7517` (amber — running/waiting badges)
+- Danger: `#E24B4A` (red — stop button, error states)
+- Background: system default (respects light/dark mode)
+
+**Typography:**
+- Task titles: 16pt semibold
+- Body text: 14pt regular
+- Captions/metadata: 12pt regular, secondary color
+- Step labels: 11pt, color-coded by status
+
+**Corner radius:** 16pt for cards, 24pt for the phone frame, full round for buttons and pills
+
+#### SwiftUI View Specifications
+
+**HomeView.swift:**
+```swift
+// Layout: VStack with ScrollView of task history cards + bottom input area
+// Task history cards: rounded rect with status color left border
+//   - Status label ("Completed" in green, "Failed" in red)
+//   - Task description (1 line, bold)
+//   - Metadata: "3 steps · 4.2s · Settings" in caption gray
+// Center: large circular mic button (56pt diameter, #534AB7 fill, white mic SF Symbol)
+//   - Tap triggers SpeechService.startListening()
+//   - While listening: pulsing animation on button, waveform indicator
+// Bottom: HStack with TextField("Type a task...") + send button
+//   - TextField: rounded capsule border, 44pt height
+//   - Send button: circle, secondary background, arrow.up SF Symbol
+// Navigation: pushes to TaskRunningView when command sent
+```
+
+**TaskRunningView.swift:**
+```swift
+// Header: HStack with back chevron, task name (bold), status badge
+//   - Badge: "Running" (amber bg #FAEEDA, amber text #854F0B)
+//           "Waiting" (amber, when confirmation/handoff pending)
+//           "Done" (green bg, green text)
+//
+// Section 1 — Plan (if plan was generated):
+//   - Label "Plan" in caption gray
+//   - ForEach step: HStack with status circle + step text
+//     - Completed: green filled circle with white checkmark (checkmark SF Symbol)
+//     - Current: amber ring with step number, text is bold
+//     - Upcoming: gray ring with step number, text is tertiary color
+//
+// Section 2 — Memory (if any values stored):
+//   - Label "Memory" in caption gray
+//   - Horizontal ScrollView of pills: purple-tint bg (#EEEDFE), key in small caption, value in bold
+//
+// Section 3 — Live actions:
+//   - Label "Live actions" in caption gray
+//   - ScrollView of action rows, newest on top
+//   - Each row: HStack with "step N" in green caption + action description
+//   - Auto-scrolls to newest
+//
+// Bottom: "Stop task" button (danger background, white text, full width, rounded)
+//   - Sends {"type": "stop"} via WebSocket
+```
+
+**ConfirmationSheet.swift:**
+```swift
+// Presented as .sheet(isPresented:) — bottom sheet style
+// Top: drag handle (32pt wide, 3pt tall, gray, centered)
+// Header: HStack with amber warning triangle SF Symbol (exclamationmark.triangle) + title
+//   - Title: "Confirm booking" or "Confirm send" etc. (16pt semibold)
+//   - Subtitle: "Spectra wants to book a ride" (12pt secondary)
+//
+// Detail card: rounded rect with secondary background
+//   - Key-value rows: App, Action, Price (if applicable), Comparison (if applicable)
+//   - Price in green if it's the cheaper option
+//
+// Buttons: HStack with equal-width Cancel (outline) and Confirm (purple filled)
+//   - Cancel: sends {"type": "confirm", "approved": false}
+//   - Confirm: sends {"type": "confirm", "approved": true}
+//
+// Also used for handoff: shows "Your turn: {reason}" with a single "I'm done" button
+//   - Sends {"type": "takeover_done"}
+```
+
+**ResultView.swift:**
+```swift
+// Centered layout showing task completion
+// Top: large green checkmark circle (64pt) or red X for failure
+// Title: summary text (16pt semibold)
+// Stats row: HStack of stat pills
+//   - "8 steps" | "12.3s" | "2 apps" — each in secondary bg pill
+// Memory section (if any): same pill layout as TaskRunningView
+// Action log: expandable list of all steps taken
+// Bottom: "New task" button (purple filled, full width) — pops back to HomeView
+```
+
+#### WebSocket Service Pattern
+
+```swift
+// WebSocketService.swift — ObservableObject for SwiftUI
+class WebSocketService: ObservableObject {
+    @Published var isConnected = false
+    @Published var currentStatus: TaskStatus?
+    @Published var memoryItems: [MemoryItem] = []
+    @Published var planSteps: [PlanStep] = []
+    @Published var confirmationRequest: ConfirmationRequest?
+    @Published var handoffRequest: HandoffRequest?
+    @Published var taskResult: TaskResult?
+    
+    private var webSocket: URLSessionWebSocketTask?
+    
+    func connect() {
+        let url = URL(string: "ws://localhost:8765/ws")!
+        webSocket = URLSession.shared.webSocketTask(with: url)
+        webSocket?.resume()
+        isConnected = true
+        receiveMessage()  // Start listening loop
+    }
+    
+    func sendCommand(task: String) {
+        let msg = ["type": "command", "task": task]
+        send(msg)
+    }
+    
+    func sendConfirmation(approved: Bool) {
+        send(["type": "confirm", "approved": approved ? "true" : "false"])
+        confirmationRequest = nil
+    }
+    
+    func sendTakeoverDone() {
+        send(["type": "takeover_done"])
+        handoffRequest = nil
+    }
+    
+    func sendStop() {
+        send(["type": "stop"])
+    }
+    
+    func sendPlanApproval(approved: Bool) {
+        send(["type": "plan_approve", "approved": approved ? "true" : "false"])
+    }
+    
+    private func receiveMessage() {
+        webSocket?.receive { [weak self] result in
+            // Parse JSON, update @Published properties based on "type" field
+            // Post local notifications via NotificationService
+            // Then call receiveMessage() again to keep listening
+        }
+    }
+}
+```
+
+#### Speech Service Pattern
+
+```swift
+// SpeechService.swift
+import Speech
+
+class SpeechService: ObservableObject {
+    @Published var isListening = false
+    @Published var transcript = ""
+    
+    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private let audioEngine = AVAudioEngine()
+    
+    func startListening() {
+        // Request authorization, start audio engine, begin recognition
+        // Update transcript as words are recognized
+        // After 3s of silence, stop and return final transcript
+    }
+    
+    func stopListening() {
+        audioEngine.stop()
+        recognitionTask?.cancel()
+        isListening = false
+    }
+}
+```
+
+---
+
 ## 6. Project Structure
 
 ```
 spectra/
 ├── README.md
-├── .env.example              # GEMINI_API_KEY=sk-ant-...
-├── requirements.txt          # facebook-wda, google-genai, rich, pydantic
+├── .env.example              # GEMINI_API_KEY=...
+├── requirements.txt          # facebook-wda, google-genai, rich, pydantic, fastapi, uvicorn, websockets
 │
 ├── core/
 │   ├── __init__.py
 │   ├── tree_reader.py       # WDA connection + tree extraction + metadata + screenshot fallback
 │   ├── tree_parser.py       # XML → compact ref format
-│   ├── planner.py           # Gemini API integration with tool_use
+│   ├── planner.py           # Gemini API integration with function calling
 │   ├── executor.py          # Translate tool calls → WDA actions
 │   ├── agent.py             # Main observe→think→act loop
 │   ├── stuck_detector.py    # Loop/stuck detection logic
@@ -1621,9 +2564,35 @@ spectra/
 │   ├── background.py        # Background threaded execution
 │   └── router.py            # Task intent classification and app routing
 │
+├── server/
+│   ├── __init__.py
+│   └── ws_server.py         # FastAPI WebSocket server bridging iOS app ↔ agent
+│
+├── ios/
+│   └── Spectra/
+│       ├── Spectra.xcodeproj
+│       └── Spectra/
+│           ├── SpectraApp.swift
+│           ├── ContentView.swift
+│           ├── Views/
+│           │   ├── HomeView.swift
+│           │   ├── TaskRunningView.swift
+│           │   ├── ConfirmationSheet.swift
+│           │   └── ResultView.swift
+│           ├── Services/
+│           │   ├── WebSocketService.swift
+│           │   ├── SpeechService.swift
+│           │   └── NotificationService.swift
+│           ├── Models/
+│           │   ├── TaskStatus.swift
+│           │   ├── ConfirmationRequest.swift
+│           │   ├── PlanStep.swift
+│           │   └── MemoryItem.swift
+│           └── Assets.xcassets
+│
 ├── voice/
 │   ├── __init__.py
-│   └── listener.py          # Speech-to-text input
+│   └── listener.py          # Speech-to-text (terminal fallback)
 │
 ├── recorder/
 │   ├── __init__.py
@@ -1631,20 +2600,18 @@ spectra/
 │   ├── replayer.py          # Replay with element matching
 │   └── matcher.py           # Weighted multi-signal element matching
 │
-├── ui/
-│   ├── __init__.py
-│   └── terminal.py          # Rich terminal dashboard
-│
 ├── flows/                    # Saved .spectra flow files
 │   └── .gitkeep
 │
 ├── scripts/
 │   ├── start_wda.sh         # Launch WDA
-│   └── run_agent.sh         # Set env + run agent
+│   ├── start_server.sh      # Launch WebSocket server
+│   └── run_agent.sh         # Set env + run agent (terminal mode)
 │
 └── tests/
-    ├── test_tree_parser.py  # Sanity checks for tree filtering
-    └── test_executor.py     # Verify actions dispatch correctly
+    ├── test_tree_parser.py
+    ├── test_executor.py
+    └── test_ws_server.py
 ```
 
 ---
@@ -1660,8 +2627,8 @@ Follow these steps exactly. The entire stack depends on WDA running successfully
 | Xcode 16.x or later | `xcodebuild -version` |
 | Xcode CLI tools | `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` |
 | Python 3.11+ | `python3 --version` |
-| pip packages | `pip install facebook-wda google-genai rich pydantic` |
-| Gemini API key | `export GEMINI_API_KEY="AIza-your-key-here"` in ~/.zshrc |
+| pip packages | `pip install facebook-wda google-genai rich pydantic fastapi uvicorn websockets` |
+| Gemini API key | `export GEMINI_API_KEY="your-key-here"` in ~/.zshrc |
 
 ### 7.2 Boot the iOS Simulator
 
@@ -1781,11 +2748,11 @@ print(f'Metadata: {meta}')
 
 ### Sprint 4 — LLM Planner
 **Owner:** Pre-work (Krish) or hackathon · **Time:** 2 hours · **Depends on:** Sprint 3
-**Goal:** Send compact tree + user goal to Gemini, get structured action back. See Module 5.3.
-**Deliverable:** `core/planner.py` with `Planner.next_action()` and `next_action_vision()` using Gemini tool_use.
+**Goal:** Send compact tree + user goal to Claude, get structured action back. See Module 5.3.
+**Deliverable:** `core/planner.py` with `Planner.next_action()` and `next_action_vision()` using Claude tool_use.
 **Acceptance criteria:**
 - [ ] `Planner.next_action(tree, task, history, metadata)` returns a tool call dict
-- [ ] Uses Gemini's native `tool_use` — no text parsing needed
+- [ ] Uses Claude's native `tool_use` — no text parsing needed
 - [ ] All 12 tools defined: tap, tap_xy, type_text, scroll, go_back, go_home, wait, remember, handoff, plan, done, stuck
 - [ ] System prompt includes iOS patterns, memory instructions, safety rules, planning guidance
 - [ ] Uses `tool_choice={"type": "any"}` to force action selection
@@ -1826,17 +2793,21 @@ print(f'Action: {action}')
 python3 -c "from core.agent import run_agent; run_agent('Turn on Dark Mode')"
 ```
 
-### Sprint 6 — Voice Input and Terminal UI (PARALLEL)
-**Owner:** Person B · **Time:** 8–12 hours · **Depends on:** Sprint 5 working
-**Goal:** Voice activation and Rich-based terminal dashboard for demos. See Module 5.7.
+### Sprint 6 — iOS App + WebSocket Server (PARALLEL)
+**Owner:** Krish (SwiftUI) + Person B (WebSocket server) · **Time:** 8–12 hours · **Depends on:** Sprint 5 working
+**Goal:** Native SwiftUI app on the simulator as the primary UI, connected to Python backend via WebSocket. See Modules 5.15 and 5.16.
 **Acceptance criteria:**
-- [ ] Pressing Enter starts listening via microphone
-- [ ] Silence detection (5s timeout) stops recording
-- [ ] Transcribed text feeds into the agent loop
-- [ ] Fallback: user can type a command instead
-- [ ] Rich-based dashboard showing: current task, compact tree, action taken, step count, status
-- [ ] Color coding: green=success, yellow=thinking, red=stuck/error
-- [ ] Readable from the back of a room (demo-ready)
+- [ ] FastAPI WebSocket server runs on Mac at `ws://localhost:8765/ws`
+- [ ] Server wraps BackgroundRunner and sends status/confirm/done messages as JSON
+- [ ] SwiftUI app connects to WebSocket on launch
+- [ ] HomeView: chat-style task history + mic button + text input
+- [ ] Voice input works via iOS `SFSpeechRecognizer`
+- [ ] TaskRunningView: plan checklist, memory pills, live action feed, stop button
+- [ ] ConfirmationSheet: bottom sheet with action details + Cancel/Confirm buttons
+- [ ] ResultView: task summary with stats
+- [ ] Local notifications for progress, memory, confirmation, and completion
+- [ ] Confirmation notification deep-links back to app and shows ConfirmationSheet
+- [ ] End-to-end: speak "Turn on Dark Mode" → agent runs → notifications appear → done notification → tap to see results
 
 ### Sprint 7 — Recording and Replay (PARALLEL)
 **Owner:** Person C · **Time:** 8–12 hours · **Depends on:** Sprint 5 working
@@ -1915,7 +2886,7 @@ UITableView and UICollectionView recycle cells — off-screen elements do not ex
 ### 10.4 System Alerts
 Permission dialogs appear under `com.apple.springboard`, not in the app's tree. Check for alerts before each action and auto-accept based on button text ("Allow", "OK", "Continue").
 
-### 10.5 Gemini API Rate Limits
+### 10.5 Claude API Rate Limits
 At Tier 1: 50 RPM, 40K ITPM. An agent loop at 2–3s intervals = ~20–30 RPM (fits). But 30 requests × 3K tokens = 90K ITPM (exceeds). Use prompt caching — cached tokens don't count toward ITPM. Upgrade to Tier 2 ($40) for safety.
 
 ### 10.6 Accessibility Tree Quality by Framework
@@ -1936,7 +2907,7 @@ At Tier 1: 50 RPM, 40K ITPM. An agent loop at 2–3s intervals = ~20–30 RPM (f
 - Accessibility tree extraction from any running iOS app via WDA
 - Tree serialization into compact, token-efficient format with stable element refs
 - Screenshot fallback when tree is unavailable (WDA failure) or too sparse (< 3 interactive elements)
-- LLM integration (Gemini API) with structured tool_use actions
+- LLM integration (Gemini 3 Flash) with structured function calling
 - Action execution: tap, tap_xy, type text, scroll, navigate back, go home, wait
 - Multi-step task completion with automatic re-snapping after each action
 - Stuck/loop detection with automatic strategy changes
@@ -1946,10 +2917,12 @@ At Tier 1: 50 RPM, 40K ITPM. An agent loop at 2–3s intervals = ~20–30 RPM (f
 - User takeover: agent hands control to user for sensitive input (passwords, payment), resumes after
 - Background execution: agent runs in background thread with live progress feed
 - Task routing: automatic intent classification and app selection from natural language
-- Voice command input via speech_recognition
+- Native SwiftUI iOS app as primary frontend (chat UI, mic input, plan approval, confirmations)
+- WebSocket server bridging iOS app to Python agent backend
+- iOS local notifications for progress, confirmations, and completion
+- Voice command input via iOS SFSpeechRecognizer
 - Flow recording to .spectra JSONL files
 - Deterministic replay with three-tier element matching
-- Rich terminal dashboard for demo presentation
 - Demo scenarios with backup videos
 
 ### 11.2 Out of Scope (Post-Hackathon)
@@ -1972,10 +2945,10 @@ At Tier 1: 50 RPM, 40K ITPM. An agent loop at 2–3s intervals = ~20–30 RPM (f
 | Accessibility tree | Structured, semantic map of every UI element — names, types, positions, states — exposed for screen readers like VoiceOver |
 | Ref / Reference number | Sequential integer [1], [2], [3] assigned to each interactive element. Used by the LLM to specify targets. Regenerated every turn. |
 | Compact tree | Filtered, token-efficient text representation. ~200–500 tokens vs. 3,000–5,000 for a screenshot. |
-| tool_use | Gemini API feature returning structured JSON tool calls. Zero parse errors. |
+| tool_use | Claude API feature returning structured JSON tool calls. Zero parse errors. |
 | facebook-wda | Python library wrapping WDA's REST API. Direct HTTP, no Appium. |
 | .spectra file | JSONL recording format for deterministic replay |
-| Prompt caching | Gemini API feature caching the system prompt across turns, ~80% input cost reduction |
+| Prompt caching | Anthropic API feature caching the system prompt across turns, ~80% input cost reduction |
 | perception_mode | Metadata field indicating whether the agent is using 'tree' (primary) or 'screenshot' (fallback) perception |
 | Cross-app memory | Key-value store persisting within a task session, enabling the agent to remember values (e.g. prices) across app switches |
 | Confirmation gate | Safety check that pauses the agent before irreversible actions (send, purchase, delete) and requires user approval |
